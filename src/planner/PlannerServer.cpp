@@ -179,7 +179,7 @@ void PlannerServer::recvSetMessageResultBatch(std::span<const uint8_t> buffer)
     if (!req->ParseFromArray(buffer.data(), buffer.size())) {
         throw std::runtime_error("Error deserialising message");
     }
-    planner.setMessageResultBatch(req);
+    planner.setMessageResultBatch(req, static_cast<int64_t>(buffer.size()));
 }
 
 std::unique_ptr<google::protobuf::Message> PlannerServer::recvGetMessageResult(

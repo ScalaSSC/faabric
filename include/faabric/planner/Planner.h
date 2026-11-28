@@ -71,8 +71,10 @@ class Planner
 
     // Setters/getters for individual message results
 
+    // `wireBytes`: the batch's size as it arrived, for plannerResultSummary.
     void setMessageResultBatch(
-      std::shared_ptr<faabric::BatchExecuteRequest> batchMsg);
+      std::shared_ptr<faabric::BatchExecuteRequest> batchMsg,
+      int64_t wireBytes = 0);
 
     // Takes in every result batch that is waiting under one hold of the
     // request-status lock.
@@ -185,6 +187,15 @@ class Planner
     faabric::util::ThreadSafeQueue<std::shared_ptr<faabric::BatchExecuteRequest>>
       resultBatchQueue;
     std::mutex resultDrainMx;
+    // Bytes of the batches that came in since the last drain counted them.
+    std::atomic<int64_t> resultBytesPending{ 0 };
+
+    // Inputs go on to the workers in rounds (any mode). With a linger, a
+    // round waits until inputBatchLingerUs after the oldest input waiting
+    // to go, or until one worker has inputBatchMax of them. 0 (default):
+    // whatever is there goes at once.
+    std::atomic<int> inputBatchLingerUs{ 0 };
+    std::atomic<int> inputBatchMax{ 1024 };
 
     // Wake the input scheduler (inputs arrived, or an app finished and freed
     // an in-flight slot) and the dispatcher (requests scheduled), instead of

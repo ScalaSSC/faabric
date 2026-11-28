@@ -1138,6 +1138,8 @@ void Scheduler::fillFluxWorkerStats(faabric::WorkerStats& out)
     auto* overhead = out.mutable_fluxoverhead();
     overhead->set_routingcpuns(load(fluxOverhead.routingCpuNs));
     overhead->set_routingwallns(load(fluxOverhead.routingWallNs));
+    overhead->set_chainedsends(load(fluxOverhead.chainedSends));
+    overhead->set_chainedsentrequests(load(fluxOverhead.chainedSentRequests));
     overhead->set_routedrequests(load(fluxOverhead.routedRequests));
     {
         auto tiers = decentralScheduler.fluxRouteTiers();
@@ -1863,36 +1865,80 @@ void Scheduler::enqueueChainedCalls(
     SPDLOG_DEBUG("Enqueueing chained calls finished");
 }
 
+namespace {
+// What the planner never reads of an operator's result: its input and
+// output, the metric map kept on the way, and the strings only an invocation
+// from outside needs. Timings, ids and hosts stay.
+void slimResult(faabric::Message& msg)
+{
+    msg.clear_inputdata();
+    msg.clear_outputdata();
+    msg.clear_metricrecorder();
+    msg.clear_cmdline();
+    msg.clear_snapshotkey();
+    msg.clear_resultkey();
+    msg.clear_statuskey();
+    msg.clear_pythonuser();
+    msg.clear_pythonfunction();
+    msg.clear_pythonentry();
+}
+}
+
 void Scheduler::setMessageResults()
 {
+    auto nowUs = []() { return faabric::util::getGlobalClock().epochMicros(); };
     while (!stopBatchTimer) {
-        // Report results as soon as there are some; whatever finishes while
-        // a report is in flight goes with the next one.
+        // Woken when a batch starts, and again only if it fills up.
         resultsWake.wait(SAFETY_WAKE);
 
         if (stopBatchTimer) {
             break;
         }
 
-        faabric::util::FullLock setResultMsgsLock(setResultMsgsMx);
+        // Hold the batch open until it is full or its first result has
+        // waited out the linger; results that finish meanwhile join it.
+        size_t maxResults = static_cast<size_t>(
+          std::max(1, resultBatchMax.load(std::memory_order_relaxed)));
+        while (!stopBatchTimer) {
+            int64_t waitUs = 0;
+            {
+                faabric::util::SharedLock lock(setResultMsgsMx);
+                if (setResultMsgs.empty() ||
+                    setResultMsgs.size() >= maxResults) {
+                    break;
+                }
+                waitUs = setResultFirstAtUs +
+                         resultBatchLingerUs.load(std::memory_order_relaxed) -
+                         nowUs();
+            }
+            if (waitUs <= 0) {
+                break;
+            }
+            resultsWake.wait(std::chrono::microseconds(waitUs));
+        }
+
         std::vector<std::unique_ptr<faabric::Message>> tempSetResultMsgs;
-        if (!setResultMsgs.empty()) {
+        {
+            faabric::util::FullLock lock(setResultMsgsMx);
             tempSetResultMsgs = std::move(setResultMsgs);
             setResultMsgs.clear();
         }
-        setResultMsgsLock.unlock();
+        if (tempSetResultMsgs.empty()) {
+            continue;
+        }
 
-        if (!tempSetResultMsgs.empty()) {
-            auto& plannerCli = faabric::planner::getPlannerClient();
-
+        // What piled up while a report was in flight may be more than one
+        // batch holds: it goes as several.
+        auto& plannerCli = faabric::planner::getPlannerClient();
+        for (size_t start = 0; start < tempSetResultMsgs.size();
+             start += maxResults) {
+            size_t end = std::min(tempSetResultMsgs.size(), start + maxResults);
             auto req = faabric::util::batchExecFactory("FAASM", "Func", 0);
-            for (auto& msg : tempSetResultMsgs) {
-                auto* message = req->add_messages();
-                *message = std::move(*msg);
+            for (size_t i = start; i < end; i++) {
+                *req->add_messages() = std::move(*tempSetResultMsgs[i]);
             }
             SPDLOG_DEBUG("Set result batch size: {}", req->messages_size());
             plannerCli.setMessageResultBatch(req);
-            tempSetResultMsgs.clear();
         }
     }
 }
@@ -1902,8 +1948,14 @@ void Scheduler::enqueueSetResults(
 {
     SPDLOG_DEBUG("Enqueueing set results for {} messages",
                  req->messages_size());
-    faabric::util::FullLock lock(setResultMsgsMx);
 
+    bool slim = resultSlim.load(std::memory_order_relaxed);
+    // Whether the batch's operator belongs to the registered application:
+    // a batch is one function, so looked up once.
+    std::string slimUserFunc;
+    bool slimIt = false;
+    std::vector<std::unique_ptr<faabric::Message>> results;
+    results.reserve(req->messages_size());
     for (int i = 0; i < req->messages_size(); i++) {
         faabric::Message& msg = req->mutable_messages()->at(i);
         int workerExecuteTime =
@@ -1922,10 +1974,41 @@ void Scheduler::enqueueSetResults(
         runtimeStats.updateInstanceExecutionMetrics(
           userFuncPar, queueWaitTime, waitMsgSize, workerExecuteTime);
 
-        setResultMsgs.emplace_back(std::make_unique<faabric::Message>(msg));
+        auto result = std::make_unique<faabric::Message>(msg);
+        if (slim) {
+            // Only an operator's result: what is invoked from outside is
+            // waited for, output and all.
+            std::string userFunc = msg.user() + "_" + msg.function();
+            if (userFunc != slimUserFunc) {
+                slimUserFunc = userFunc;
+                slimIt = decentralScheduler.lookupNode(userFunc) != nullptr;
+            }
+            if (slimIt) {
+                slimResult(*result);
+            }
+        }
+        results.push_back(std::move(result));
     }
-    lock.unlock();
-    resultsWake.notify();
+
+    bool wake = false;
+    {
+        faabric::util::FullLock lock(setResultMsgsMx);
+        bool starts = setResultMsgs.empty();
+        if (starts) {
+            setResultFirstAtUs = faabric::util::getGlobalClock().epochMicros();
+        }
+        for (auto& result : results) {
+            setResultMsgs.push_back(std::move(result));
+        }
+        // The sender sleeps through a batch's linger: it needs waking only
+        // to start one, or to send one that is full.
+        size_t maxResults = static_cast<size_t>(
+          std::max(1, resultBatchMax.load(std::memory_order_relaxed)));
+        wake = starts || setResultMsgs.size() >= maxResults;
+    }
+    if (wake) {
+        resultsWake.notify();
+    }
     SPDLOG_DEBUG("Enqueueing set results finished");
 }
 
@@ -1985,10 +2068,28 @@ void Scheduler::dispatchChainedMsgs()
 {
     // The sends to other hosts, side by side, on threads kept for it.
     faabric::util::ParallelRunner senders;
+    // With a linger: routed requests for other workers held back, and since
+    // when the oldest of them has been. A flush restarts this thread, which
+    // drops them.
+    std::map<std::string, std::list<std::unique_ptr<faabric::Message>>>
+      heldRemote;
+    int64_t heldSinceUs = 0;
     while (!stopThreadTimer) {
         // Route chained calls as soon as there are some; whatever arrives
         // while a round is being routed and sent goes with the next one.
-        chainedWake.wait(SAFETY_WAKE);
+        // Held requests wake it when their linger is up.
+        if (heldRemote.empty()) {
+            chainedWake.wait(SAFETY_WAKE);
+        } else {
+            int64_t waitUs =
+              heldSinceUs +
+              chainedBatchLingerUs.load(std::memory_order_relaxed) -
+              faabric::util::getGlobalClock().epochMicros();
+            // Not below 200 us, so that a re-plan pausing the routing does
+            // not turn this into a spin.
+            chainedWake.wait(
+              std::chrono::microseconds(std::max<int64_t>(waitUs, 200)));
+        }
 
         if (stopThreadTimer) {
             break;
@@ -2146,7 +2247,7 @@ void Scheduler::dispatchChainedMsgs()
         }
 
         faabric::util::FullLock lock(scheduledMsgsMapMx);
-        if (scheduledMsgsMap.empty()) {
+        if (scheduledMsgsMap.empty() && heldRemote.empty()) {
             lock.unlock();
             continue;
         }
@@ -2177,6 +2278,29 @@ void Scheduler::dispatchChainedMsgs()
             enqueueMessageBatch(std::move(localIt->second), thisHost, true);
             msgsCallMap.erase(localIt);
         }
+        // With a linger, the rest wait to go with more: until the oldest has
+        // waited it out, or one worker's share is full.
+        int lingerUs = chainedBatchLingerUs.load(std::memory_order_relaxed);
+        if (lingerUs > 0 || !heldRemote.empty()) {
+            int64_t nowUs = faabric::util::getGlobalClock().epochMicros();
+            if (heldRemote.empty() && !msgsCallMap.empty()) {
+                heldSinceUs = nowUs;
+            }
+            size_t maxRequests = static_cast<size_t>(
+              std::max(1, chainedBatchMax.load(std::memory_order_relaxed)));
+            bool full = false;
+            for (auto& [hostIp, msgs] : msgsCallMap) {
+                auto& held = heldRemote[hostIp];
+                held.splice(held.end(), msgs);
+                full = full || held.size() >= maxRequests;
+            }
+            msgsCallMap.clear();
+            if (!full && nowUs - heldSinceUs < lingerUs) {
+                continue;
+            }
+            msgsCallMap = std::move(heldRemote);
+            heldRemote.clear();
+        }
         // The rest go to their hosts, every mode alike: synchronously, each
         // reply carrying the receiver's room (ModeFlux keeps it, the others
         // ignore it). The hosts side by side, the last on this thread.
@@ -2200,6 +2324,15 @@ void Scheduler::dispatchChainedMsgs()
         if (!msgsCallMap.empty()) {
             std::vector<std::function<void()>> sends;
             sends.reserve(msgsCallMap.size());
+            int64_t sentRequests = 0;
+            for (const auto& [hostIp, msgs] : msgsCallMap) {
+                sentRequests += static_cast<int64_t>(msgs.size());
+            }
+            fluxOverhead.chainedSends.fetch_add(
+              static_cast<int64_t>(msgsCallMap.size()),
+              std::memory_order_relaxed);
+            fluxOverhead.chainedSentRequests.fetch_add(
+              sentRequests, std::memory_order_relaxed);
             for (auto it = msgsCallMap.begin(); it != msgsCallMap.end(); ++it) {
                 sends.emplace_back([&sendTo, it]() {
                     sendTo(it->first, std::move(it->second));
@@ -2323,6 +2456,35 @@ void Scheduler::resetParameter(std::string key, int32_t value)
         // instead of re-instantiating it. 0 (default) keeps the full reset.
         faabric::executor::setLightReset(value != 0);
         SPDLOG_INFO("Reset light_reset parameter to : {}", value);
+    } else if (key == "result_batch_linger_us") {
+        // Any mode: how long a batch of results waits for more before it
+        // goes to the planner. Default 10000; 0 sends at once.
+        resultBatchLingerUs.store(std::max(0, value),
+                                  std::memory_order_relaxed);
+        SPDLOG_INFO("Reset result_batch_linger_us parameter to : {}", value);
+    } else if (key == "result_batch_max") {
+        // Any mode: the most results in one batch. Default 1024.
+        resultBatchMax.store(std::max(1, value), std::memory_order_relaxed);
+        resultsWake.notify();
+        SPDLOG_INFO("Reset result_batch_max parameter to : {}", value);
+    } else if (key == "result_slim") {
+        // Any mode: operators' results go without what the planner never
+        // reads. Default 1.
+        resultSlim.store(value != 0, std::memory_order_relaxed);
+        SPDLOG_INFO("Reset result_slim parameter to : {}", value);
+    } else if (key == "chained_batch_linger_us") {
+        // Any mode: how long routed chained requests for other workers wait
+        // for more before they go. 0 (default): at once.
+        chainedBatchLingerUs.store(std::max(0, value),
+                                   std::memory_order_relaxed);
+        chainedWake.notify();
+        SPDLOG_INFO("Reset chained_batch_linger_us parameter to : {}", value);
+    } else if (key == "chained_batch_max") {
+        // Any mode: the most chained requests for one worker they wait for.
+        // Default 1024.
+        chainedBatchMax.store(std::max(1, value), std::memory_order_relaxed);
+        chainedWake.notify();
+        SPDLOG_INFO("Reset chained_batch_max parameter to : {}", value);
     } else if (key == "alpha") {
         double newAlpha = value / 1000.0;
         SPDLOG_INFO("Alpha is set to {}", newAlpha);

@@ -60,6 +60,8 @@ struct PlannerState
 
     std::shared_mutex scheduledMsgsMapMx;
     std::map<std::string, std::list<std::unique_ptr<Message>>> scheduledMsgsMap;
+    // When the oldest request in scheduledMsgsMap was put there.
+    int64_t scheduledFirstAtUs = 0;
 
     // Metrics
     std::unique_ptr<ApplicationMetrics> applicationMetrics;

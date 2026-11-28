@@ -656,6 +656,9 @@ class Scheduler
         std::atomic<int64_t> execMinorFaults{ 0 };
         std::atomic<int64_t> resetMinorFaults{ 0 };
         std::atomic<int64_t> faultBatches{ 0 };
+        // Chained requests sent on to other workers (any mode).
+        std::atomic<int64_t> chainedSends{ 0 };
+        std::atomic<int64_t> chainedSentRequests{ 0 };
 
         void reset()
         {
@@ -677,6 +680,8 @@ class Scheduler
                                    &routingWallNs }) {
                 counter->store(0, std::memory_order_relaxed);
             }
+            chainedSends.store(0, std::memory_order_relaxed);
+            chainedSentRequests.store(0, std::memory_order_relaxed);
         }
     };
     FluxOverheadCounters fluxOverhead;
@@ -709,6 +714,26 @@ class Scheduler
 
     std::shared_mutex setResultMsgsMx;
     std::vector<std::unique_ptr<faabric::Message>> setResultMsgs;
+    // When the oldest result in setResultMsgs came in (under its lock).
+    int64_t setResultFirstAtUs = 0;
+
+    // Results go to the planner in batches (any mode): a batch leaves once
+    // it holds resultBatchMax results, or resultBatchLingerUs after its
+    // first one came in. The planner takes in every worker's results one
+    // message at a time per worker, so fewer, fuller messages are what let
+    // more results through. 0 linger sends whatever is there at once.
+    std::atomic<int> resultBatchLingerUs{ 10000 };
+    std::atomic<int> resultBatchMax{ 1024 };
+    // Results of a registered application's operators leave behind what the
+    // planner never reads of them: their input, output and metric map.
+    std::atomic<bool> resultSlim{ true };
+
+    // Chained requests for other workers (any mode), like results: with a
+    // linger they are held until chainedBatchLingerUs after the oldest, or
+    // until one worker has chainedBatchMax of them. Requests kept here never
+    // wait. 0 (default): they go as soon as they are routed.
+    std::atomic<int> chainedBatchLingerUs{ 0 };
+    std::atomic<int> chainedBatchMax{ 1024 };
 
     // ---- Batch Execution ----
     std::thread batchTimerThread;

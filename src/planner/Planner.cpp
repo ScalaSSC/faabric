@@ -383,12 +383,14 @@ bool Planner::isHostExpired(std::shared_ptr<Host> host, long epochTimeMs)
 
 // IMPORTANT : A -> B. But the message result of B can be set before A.
 void Planner::setMessageResultBatch(
-  std::shared_ptr<faabric::BatchExecuteRequest> batchMsg)
+  std::shared_ptr<faabric::BatchExecuteRequest> batchMsg,
+  int64_t wireBytes)
 {
     SPDLOG_DEBUG("Planner received message result batch with {} messages",
                  batchMsg->messages_size());
 
     RETURN_IF_OUTPUTTING
+    resultBytesPending.fetch_add(wireBytes, std::memory_order_relaxed);
     resultBatchQueue.enqueue(std::move(batchMsg));
     while (true) {
         // Someone is taking results in: ours goes with theirs.
@@ -489,7 +491,8 @@ void Planner::drainMessageResults()
           results,
           cpuStartNs >= 0 && cpuEndNs >= cpuStartNs ? cpuEndNs - cpuStartNs : 0,
           heldStartUs - waitStartUs,
-          faabric::util::getGlobalClock().epochMicros() - heldStartUs);
+          faabric::util::getGlobalClock().epochMicros() - heldStartUs,
+          resultBytesPending.exchange(0, std::memory_order_relaxed));
     }
     reqStatusLock.unlock();
     // In-flight slots are free: inputs held back may go now.
@@ -713,6 +716,11 @@ void Planner::doEnqueueSchedMessages(
     std::map<std::string, std::map<std::string, int>> msgCallsCounter;
 
     auto currentTime = faabric::util::getGlobalClock().epochMicros();
+    bool starts = state.scheduledMsgsMap.empty();
+    if (starts && !msgs.empty()) {
+        state.scheduledFirstAtUs = currentTime;
+    }
+    size_t fullest = 0;
     for (int i = 0; i < msgs.size(); i++) {
         auto msg = std::move(msgs[i]);
         auto host = hosts[i];
@@ -721,9 +729,17 @@ void Planner::doEnqueueSchedMessages(
         std::string userFuncPar = faabric::util::getUserFuncPar(*msg);
         msgCallsCounter[userFuncPar][host]++;
 
-        state.scheduledMsgsMap[host].push_back(std::move(msg));
+        auto& waiting = state.scheduledMsgsMap[host];
+        waiting.push_back(std::move(msg));
+        fullest = std::max(fullest, waiting.size());
     }
-    scheduledWake.notify();
+    // With a linger the dispatcher sleeps through it: it needs waking only
+    // to start a round, or to send one a worker's share has filled.
+    if (inputBatchLingerUs.load(std::memory_order_relaxed) <= 0 || starts ||
+        fullest >= static_cast<size_t>(std::max(
+                     1, inputBatchMax.load(std::memory_order_relaxed)))) {
+        scheduledWake.notify();
+    }
 
     for (auto& [instancesName, hostCounter] : msgCallsCounter) {
         for (auto& [host, count] : hostCounter) {
@@ -737,11 +753,44 @@ void Planner::dequeueScheduledMsgs()
     // The sends to the hosts, side by side, on threads kept for it.
     faabric::util::ParallelRunner senders;
     while (!stopThreadTimer) {
-        // Send scheduled requests as soon as there are some; whatever is
-        // scheduled while a round is being sent goes with the next one.
+        // Send scheduled requests as soon as there are some -- or, with a
+        // linger, once the oldest has waited it out or one worker's share is
+        // full; whatever is scheduled while a round is being sent goes with
+        // the next one.
         scheduledWake.wait(SAFETY_WAKE);
         if (stopThreadTimer) {
             break;
+        }
+        int lingerUs = inputBatchLingerUs.load(std::memory_order_relaxed);
+        if (lingerUs > 0) {
+            size_t maxRequests = static_cast<size_t>(
+              std::max(1, inputBatchMax.load(std::memory_order_relaxed)));
+            while (!stopThreadTimer) {
+                int64_t waitUs = 0;
+                {
+                    faabric::util::SharedLock lock(plannerMx);
+                    if (state.scheduledMsgsMap.empty()) {
+                        break;
+                    }
+                    bool full = false;
+                    for (const auto& [hostIp, msgsList] :
+                         state.scheduledMsgsMap) {
+                        full = full || msgsList.size() >= maxRequests;
+                    }
+                    if (full) {
+                        break;
+                    }
+                    waitUs = state.scheduledFirstAtUs + lingerUs -
+                             faabric::util::getGlobalClock().epochMicros();
+                }
+                if (waitUs <= 0) {
+                    break;
+                }
+                scheduledWake.wait(std::chrono::microseconds(waitUs));
+            }
+            if (stopThreadTimer) {
+                break;
+            }
         }
         // Lock only for copying and clearing `scheduledMsgsMap`
         CONTINUE_IF_OUTPUTTING
@@ -771,6 +820,14 @@ void Planner::dequeueScheduledMsgs()
             msgsCallMap[hostIp] = std::move(msgsList); // Move ownership
         }
         state.scheduledMsgsMap.clear();
+        if (state.applicationMetrics && !msgsCallMap.empty()) {
+            int64_t requests = 0;
+            for (const auto& [hostIp, msgs] : msgsCallMap) {
+                requests += static_cast<int64_t>(msgs.size());
+            }
+            state.applicationMetrics->recordPlannerDispatch(
+              static_cast<int64_t>(msgsCallMap.size()), requests);
+        }
         // Sending takes a while; scheduling must not wait on it.
         lock.unlock();
         if (msgsCallMap.empty()) {
@@ -1259,6 +1316,8 @@ bool Planner::resetParameter(
         "faasflow_repartition_cooldown",
         "faasflow_latency_window",
         "stable_warmup_sec",
+        "input_batch_linger_us",
+        "input_batch_max",
     };
 
     faabric::util::FullLock lock(plannerMx);
@@ -1283,6 +1342,16 @@ bool Planner::resetParameter(
             runtimeReconfigPeriod = value;
         } else if (key == "max_inflight_reqs") {
             maxInflightApps.store(value);
+        } else if (key == "input_batch_linger_us") {
+            // How long a round of inputs waits for more before it goes to
+            // the workers. 0 (default): at once.
+            inputBatchLingerUs.store(std::max(0, value),
+                                     std::memory_order_relaxed);
+            scheduledWake.notify();
+        } else if (key == "input_batch_max") {
+            // The most inputs for one worker a round waits for. Default 1024.
+            inputBatchMax.store(std::max(1, value), std::memory_order_relaxed);
+            scheduledWake.notify();
         } else if (key == "max_waiting_queue_size") {
             maxWaitingQueueSize = value;
         } else if (key == "coeff_param_fix") {

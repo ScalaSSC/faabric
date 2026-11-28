@@ -50,7 +50,8 @@ class WakeSignal
 
     // Waits until notified or `timeout` has passed, and consumes the
     // notification. Returns whether it was notified.
-    bool wait(std::chrono::milliseconds timeout)
+    template<class Rep, class Period>
+    bool wait(std::chrono::duration<Rep, Period> timeout)
     {
         std::unique_lock<std::mutex> lock(mx);
         bool notified = cv.wait_for(lock, timeout, [this] { return pending; });

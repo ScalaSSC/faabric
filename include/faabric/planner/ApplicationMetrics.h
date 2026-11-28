@@ -424,6 +424,10 @@ class ApplicationMetrics
               ratio(total.routingwallns() / 1000.0, total.routedrequests()),
               alloc);
             obj.AddMember(
+              "chained_requests_per_send",
+              ratio(total.chainedsentrequests(), total.chainedsends()),
+              alloc);
+            obj.AddMember(
               "rebalance_us_per_round",
               ratio(total.rebalancecpuns() / 1000.0, total.rebalancerounds()),
               alloc);
@@ -578,7 +582,32 @@ class ApplicationMetrics
             obj.AddMember("result_lag_us_mean",
                           per(load(plannerResults.lagUs), finished),
                           alloc);
+            double bytes = load(plannerResults.bytes);
+            obj.AddMember("bytes_per_worker_batch",
+                          per(bytes, load(plannerResults.workerBatches)),
+                          alloc);
+            obj.AddMember("bytes_per_result", per(bytes, results), alloc);
             doc.AddMember("plannerResultSummary", obj, alloc);
+        }
+
+        // ---- Planner: sending inputs on (any mode) ----
+        {
+            auto load = [](const std::atomic<int64_t>& v) {
+                return static_cast<double>(v.load(std::memory_order_relaxed));
+            };
+            double rounds = load(plannerDispatch.rounds);
+            double sends = load(plannerDispatch.sends);
+            double requests = load(plannerDispatch.requests);
+            auto per = [](double sum, double n) {
+                return n > 0 ? sum / n : 0.0;
+            };
+            rapidjson::Value obj(rapidjson::kObjectType);
+            obj.AddMember("rounds", static_cast<int64_t>(rounds), alloc);
+            obj.AddMember("sends", static_cast<int64_t>(sends), alloc);
+            obj.AddMember("requests", static_cast<int64_t>(requests), alloc);
+            obj.AddMember("sends_per_round", per(sends, rounds), alloc);
+            obj.AddMember("requests_per_send", per(requests, sends), alloc);
+            doc.AddMember("plannerDispatchSummary", obj, alloc);
         }
 
         // ---- Planner ----
@@ -2070,6 +2099,11 @@ class ApplicationMetrics
               &S::routingwallns,
               &S::set_routingwallns,
               true },
+            { "chained_sends", &S::chainedsends, &S::set_chainedsends, false },
+            { "chained_sent_requests",
+              &S::chainedsentrequests,
+              &S::set_chainedsentrequests,
+              false },
         };
         return fields;
     }
@@ -2098,6 +2132,8 @@ class ApplicationMetrics
         std::atomic<int64_t> heldUs{ 0 };
         std::atomic<int64_t> finishedInputs{ 0 };
         std::atomic<int64_t> lagUs{ 0 };
+        // On the wire, as the workers sent them.
+        std::atomic<int64_t> bytes{ 0 };
         void reset()
         {
             batches = 0;
@@ -2108,8 +2144,23 @@ class ApplicationMetrics
             heldUs = 0;
             finishedInputs = 0;
             lagUs = 0;
+            bytes = 0;
         }
     } plannerResults;
+    // Planner, any mode: sending inputs on to the workers, in rounds of one
+    // send per worker that has any.
+    struct PlannerDispatchCounters
+    {
+        std::atomic<int64_t> rounds{ 0 };
+        std::atomic<int64_t> sends{ 0 };
+        std::atomic<int64_t> requests{ 0 };
+        void reset()
+        {
+            rounds = 0;
+            sends = 0;
+            requests = 0;
+        }
+    } plannerDispatch;
 
     // The cumulative counters of FluxMigrationStats, in output order.
     struct FluxCounterField
@@ -2242,8 +2293,10 @@ class ApplicationMetrics
                               int64_t results,
                               int64_t cpuNs,
                               int64_t lockWaitUs,
-                              int64_t heldUs)
+                              int64_t heldUs,
+                              int64_t bytes)
     {
+        plannerResults.bytes.fetch_add(bytes, std::memory_order_relaxed);
         plannerResults.batches.fetch_add(1, std::memory_order_relaxed);
         plannerResults.workerBatches.fetch_add(workerBatches,
                                                std::memory_order_relaxed);
@@ -2252,6 +2305,15 @@ class ApplicationMetrics
         plannerResults.lockWaitUs.fetch_add(lockWaitUs,
                                             std::memory_order_relaxed);
         plannerResults.heldUs.fetch_add(heldUs, std::memory_order_relaxed);
+    }
+
+    // Planner: one round of sending inputs on, `sends` sends carrying
+    // `requests` requests between them.
+    void recordPlannerDispatch(int64_t sends, int64_t requests)
+    {
+        plannerDispatch.rounds.fetch_add(1, std::memory_order_relaxed);
+        plannerDispatch.sends.fetch_add(sends, std::memory_order_relaxed);
+        plannerDispatch.requests.fetch_add(requests, std::memory_order_relaxed);
     }
 
     // ModeFlux, planner: routing `inputs` inputs took `cpuNs` of CPU time
@@ -2820,6 +2882,7 @@ class ApplicationMetrics
         fluxControlPlaneRounds.clear();
         plannerRouting.clear();
         plannerResults.reset();
+        plannerDispatch.reset();
         fluxExecStable.clear();
         fluxSlotTimeBySecond.clear();
 

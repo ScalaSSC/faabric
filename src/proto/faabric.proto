@@ -586,6 +586,10 @@ message FluxOverheadStats {
     // Routing chained requests, as routingCpuNs but in wall time: locks
     // waited for and preemptions included.
     int64 routingWallNs = 35;
+    // Chained requests sent on to other workers: how many sends, and how
+    // many requests they carried.
+    int64 chainedSends = 36;
+    int64 chainedSentRequests = 37;
 }
 
 // ModeFlux: what one worker's migrations and forwarding have cost. Counters
