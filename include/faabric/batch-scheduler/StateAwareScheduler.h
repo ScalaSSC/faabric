@@ -456,14 +456,15 @@ class StateAwareScheduler : public BatchScheduler
      *    every round of it the target would have got through its own work,
      *    what it covers this round and what is merged onto it, the
      *    stateless requests that sets off downstream included, so those
-     *    still run there: the recent peak, not the current load, has to
-     *    fit;
+     *    still run there, with fluxMergeMaxLoad of its capacity at most: the
+     *    recent peak, not the current load, has to fit, with headroom --
+     *    near capacity, the waits a merge adds cost more than it saves;
      *  - neither it nor the target is short of executors in this round, and
      *    the target was not busy (WorkerStats.fluxBusy) in any
      *    round of the window;
      *  - it takes part in no other merge this round.
-     * Operators go least spread first. Call after setClusterWorkerStats,
-     * with the round's plans.
+     * Operators go least spread first. Nothing with flux_merge off. Call
+     * after setClusterWorkerStats, with the round's plans.
      */
     void planFluxMerges(std::map<std::string, faabric::FluxOffloadPlan>& plans);
 
@@ -646,6 +647,24 @@ class StateAwareScheduler : public BatchScheduler
     void setFluxSpareTargets(int value)
     {
         fluxSpareTargets.store(std::max(0, value), std::memory_order_relaxed);
+    }
+
+    // ModeFlux, planner: whether it advises merges at all (flux_merge,
+    // default on).
+    void setFluxMergeEnabled(bool on)
+    {
+        fluxMergeOn.store(on, std::memory_order_relaxed);
+    }
+
+    // ModeFlux, planner: the most a merge may load its target to, as a
+    // share of its capacity, in every round of the window: the occupancy at
+    // which a worker counts as saturated (flux_saturated_occupancy_pct,
+    // default 70), so that a merge never makes it so. 0 -- every busy
+    // period measures -- leaves merges no headroom: up to capacity.
+    void setFluxMergeMaxLoadPct(int pct)
+    {
+        fluxMergeMaxLoad.store(pct <= 0 ? 1.0 : std::min(pct, 100) / 100.0,
+                               std::memory_order_relaxed);
     }
 
     /**
@@ -1249,6 +1268,8 @@ class StateAwareScheduler : public BatchScheduler
     std::atomic<int> fluxStaticPlacement{ 0 };
     // See setFluxSpareTargets.
     std::atomic<int> fluxSpareTargets{ 3 };
+    std::atomic<bool> fluxMergeOn{ true };
+    std::atomic<double> fluxMergeMaxLoad{ 0.7 };
     // See fluxRouteTiers.
     std::atomic<int64_t> fluxRoutedSpare{ 0 };
     std::atomic<int64_t> fluxRoutedRest{ 0 };

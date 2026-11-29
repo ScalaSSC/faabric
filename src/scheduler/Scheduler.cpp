@@ -2472,6 +2472,10 @@ void Scheduler::resetParameter(std::string key, int32_t value)
                         value & ~kept);
         }
         SPDLOG_INFO("Reset flux_disable parameter to : {}", kept);
+    } else if (key == "flux_merge") {
+        // ModeFlux: the planner's (see Planner::resetParameter); a worker
+        // only carries out the merges it is advised.
+        SPDLOG_INFO("Reset flux_merge parameter to : {}", value);
     } else if (key == "flux_advice_spare_targets") {
         // ModeFlux: the planner's (see Planner::resetParameter); nothing for
         // a worker to do.
@@ -3867,17 +3871,27 @@ void Scheduler::rebalanceFlux()
                                                           &tier);
     };
 
-    // ---- What this worker cannot get through before its next round ----
+    // ---- What this worker cannot get through in time ----
     //
     //   U = queued work + stateful work bound to arrive,   X = U - C~
     //
     // in executor time, each request with the stateless requests it sets off
     // here. Stateless requests still to arrive are left out: routing sends
-    // them elsewhere.
+    // them elsewhere. In time is twice over: before its next round, and
+    // within the admission window delta -- what is queued here and would not
+    // start within it, X_delta = Q - (c - r) delta, is excess too, so that a
+    // worker that keeps others' requests waiting sheds, even when it would
+    // get through them all before the round is out. The planner reckons the
+    // same of it from its stats (planFluxOffload), and covers it.
     auto workerWork = fluxWorkerWorkOf();
     double excessUs = workerWork.queuedUs +
                       inputRateScale * workerWork.pinnedUsPerSec * horizonSec -
                       capacityUs;
+    double tauUs = decentralScheduler.fluxAdmitWaitUs();
+    double admitExcessUs =
+      workerWork.queuedUs +
+      inputRateScale * workerWork.pinnedUsPerSec * tauUs / 1e6 - slots * tauUs;
+    excessUs = std::max(excessUs, admitExcessUs);
     // What this round moves: the excess, as far as the planner provided for.
     double goalUs = std::min(std::max(0.0, excessUs), coverTotalUs);
     int budgetRequests = fluxMigrateRequests;

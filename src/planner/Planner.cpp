@@ -1543,6 +1543,21 @@ bool Planner::resetParameter(
         }
         SPDLOG_INFO("Flux admission window set to {} ms", value);
     }
+    if (key == "flux_merge") {
+        // ModeFlux: whether the planner advises merges. Default 1 (on).
+        if (stateAwareScheduler) {
+            stateAwareScheduler->setFluxMergeEnabled(value != 0);
+        }
+        SPDLOG_INFO("Flux merges {}", value != 0 ? "on" : "off");
+    }
+    if (key == "flux_saturated_occupancy_pct") {
+        // ModeFlux: workers measure their capacity only above this
+        // occupancy; the planner never merges a target past it. Default 70.
+        if (stateAwareScheduler) {
+            stateAwareScheduler->setFluxMergeMaxLoadPct(value);
+        }
+        SPDLOG_INFO("Flux merge load cap set to {}%", value);
+    }
     if (key == "flux_advice_spare_targets") {
         // ModeFlux: how many spare targets every worker claims in the
         // advice, besides those covering its excess. Default 3.

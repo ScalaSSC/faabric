@@ -1115,12 +1115,21 @@ StateAwareScheduler::planFluxOffload(const FluxClusterSnapshot& snapshot,
     std::vector<Worker> workers;
     std::map<std::string, double> roomUs;
     std::map<std::string, double> capacityOf;
+    // A worker whose queue would not all start within the admission window
+    // is short by what would not, even with room over the period: it takes
+    // nothing, and is covered to shed it (rebalanceFlux reckons the same).
+    double tauUs = fluxAdmitWaitUs();
     for (const auto& [ip, workerStats] : stats) {
         double capacityUs = capacitySlotsFlux(workerStats) * horizonUs;
         capacityOf[ip] = capacityUs;
         double demandUs = demandWorkUsFlux(workerStats, horizonUs, scale);
-        workers.push_back({ ip, capacityUs - demandUs, workers.size() });
-        roomUs[ip] = capacityUs - demandUs;
+        double planRoomUs = capacityUs - demandUs;
+        double admitRoomUs = fluxAdmitOf(workerStats, tauUs, scale, 0).roomUs;
+        if (admitRoomUs < 0) {
+            planRoomUs = std::min(planRoomUs, admitRoomUs);
+        }
+        workers.push_back({ ip, planRoomUs, workers.size() });
+        roomUs[ip] = planRoomUs;
     }
     std::map<std::string, faabric::FluxOffloadPlan> plans;
     if (workers.empty()) {
@@ -1363,7 +1372,8 @@ void StateAwareScheduler::planFluxMerges(
   std::map<std::string, faabric::FluxOffloadPlan>& plans)
 {
     // State put in place stays there; ablated rebalancing would not move it.
-    if (fluxStatePinned() || fluxDisabled(kFluxDisableRebalance)) {
+    if (!fluxMergeOn.load(std::memory_order_relaxed) || fluxStatePinned() ||
+        fluxDisabled(kFluxDisableRebalance)) {
         return;
     }
     std::deque<std::shared_ptr<const FluxClusterSnapshot>> history;
@@ -1385,14 +1395,17 @@ void StateAwareScheduler::planFluxMerges(
         auto it = map.find(key);
         return it == map.end() ? 0.0 : static_cast<double>(it->second);
     };
-    // Whether `ip` got through what it had in `round`, and `extraUs` more.
+    // Whether `ip` got through what it had in `round`, and `extraUs` more,
+    // within `share` of its capacity.
     auto keepsUp = [&valueOf](const FluxClusterSnapshot& round,
                               const std::string& ip,
-                              double extraUs) {
+                              double extraUs,
+                              double share = 1.0) {
         double capacityUs = valueOf(round.capacityUs, ip);
         return round.demandUs.contains(ip) && capacityUs > 0 &&
-               valueOf(round.demandUs, ip) + extraUs <= capacityUs;
+               valueOf(round.demandUs, ip) + extraUs <= share * capacityUs;
     };
+    double maxLoad = fluxMergeMaxLoad.load(std::memory_order_relaxed);
 
     // Whether `ip` was busy -- its requests waited longer than the
     // admission window (flux_admit_wait_ms) on average -- in any round of
@@ -1507,12 +1520,12 @@ void StateAwareScheduler::planFluxMerges(
 
             // Take them on one at a time while the target would still have
             // got through all of it, downstream included, and what it covers
-            // this round, in every round of the window: three onto one if it
-            // is light, three onto two if only part fits, the rest left for
-            // a later round. The share of the operator a set of units
-            // carried in an earlier round, when it may have sat elsewhere,
-            // is taken as their share of the units it has off the target
-            // now.
+            // this round, within fluxMergeMaxLoad of its capacity, in every
+            // round of the window: three onto one if it is light, three onto
+            // two if only part fits, the rest left for a later round. The share
+            // of the operator a set of units carried in an earlier round, when
+            // it may have sat elsewhere, is taken as their share of the units
+            // it has off the target now.
             int unitsOff = unitsTotal - targetUnits;
             std::vector<std::string> sources;
             int unitsMoving = 0;
@@ -1533,7 +1546,7 @@ void StateAwareScheduler::planFluxMerges(
                         }
                     }
                     double addedUs = fraction * offUs + targetCoverUs;
-                    if (!keepsUp(*round, target, addedUs)) {
+                    if (!keepsUp(*round, target, addedUs, maxLoad)) {
                         fits = false;
                         break;
                     }
