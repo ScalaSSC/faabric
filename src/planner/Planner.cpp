@@ -1534,6 +1534,15 @@ bool Planner::resetParameter(
         }
         SPDLOG_INFO("Flux disabled mechanisms set to {}", kept);
     }
+    if (key == "flux_admit_wait_ms" || key == "flux_busy_wait_ms") {
+        // ModeFlux: the admission window (ms): inputs are routed to a worker
+        // only while it would start them within it. Workers take it too.
+        // Default 20; flux_busy_wait_ms is the old name.
+        if (stateAwareScheduler) {
+            stateAwareScheduler->setFluxAdmitWaitMs(value);
+        }
+        SPDLOG_INFO("Flux admission window set to {} ms", value);
+    }
     if (key == "flux_advice_spare_targets") {
         // ModeFlux: how many spare targets every worker claims in the
         // advice, besides those covering its excess. Default 3.

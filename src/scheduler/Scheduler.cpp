@@ -137,8 +137,9 @@ Scheduler::Scheduler()
       [this](const std::string& userFuncPar) {
           return fluxLocalLoadOf(userFuncPar);
       });
-    decentralScheduler.setFluxLocalWorkProvider(
-      [this]() { return fluxLocalWorkOf(); });
+    decentralScheduler.setFluxLocalWorkProvider([this]() {
+        return fluxLocalWorkOf(decentralScheduler.fluxAdmitWaitUs());
+    });
     decentralScheduler.setPheromoneIdleProvider([this]() {
         int queued = 0;
         {
@@ -438,6 +439,7 @@ void Scheduler::reset()
         fluxQueueWaitCount.store(0, std::memory_order_relaxed);
         fluxBusyLastPeriod.store(false, std::memory_order_relaxed);
         fluxBusyPeriods.clear();
+        fluxCalmPeriods = 0;
         fluxAdviceArrived.store(false, std::memory_order_relaxed);
         fluxQueueWaitLastUs.store(0, std::memory_order_relaxed);
         // What the last run's workers carried says nothing about the next.
@@ -762,7 +764,14 @@ void Scheduler::rollFluxCapacity(int64_t nowUs,
 {
     // The period just closed: busy if what started then waited
     // fluxBusyWaitMs on average, or nothing started while requests waited.
-    // Then the batches it ran over the period are what it can carry.
+    // Busy says only that requests wait here: it is what the room this
+    // worker reports and its merges go by. Saturated is busy with
+    // fluxSaturatedOccupancyPct of its executor cap held over the period:
+    // requests waited although it ran about all it can. Only then are the
+    // batches it ran what it can carry. Requests that wait while executors
+    // stand idle -- an operator that cannot start more at once, units being
+    // handed over, executors still starting -- say nothing of that: more
+    // work of other operators would still run.
     int64_t waitSumUs = fluxQueueWaitSumUs.exchange(0);
     int64_t waitCount = fluxQueueWaitCount.exchange(0);
     if (fluxCapacityLastRollUs > 0 && nowUs > fluxCapacityLastRollUs) {
@@ -778,9 +787,17 @@ void Scheduler::rollFluxCapacity(int64_t nowUs,
           waitCount > 0 ? static_cast<double>(waitSumUs) / waitCount
                         : (queued ? static_cast<double>(periodUs) : 0.0),
           std::memory_order_relaxed);
-        if (busy && fluxDynamicCapacityOn()) {
-            // Over the last fluxCapacityBusyPeriods busy periods, weighted
-            // by their length.
+        double saturatedSlots =
+          fluxExecutorCap() *
+          std::clamp(
+            fluxSaturatedOccupancyPct.load(std::memory_order_relaxed), 0, 100) /
+          100.0;
+        bool saturated =
+          busy && static_cast<double>(occupiedUs) >= saturatedSlots * periodUs;
+        if (saturated && fluxDynamicCapacityOn()) {
+            fluxCalmPeriods = 0;
+            // Over the last fluxCapacityBusyPeriods saturated periods,
+            // weighted by their length.
             fluxBusyPeriods.emplace_back(periodUs, occupiedUs);
             size_t keep = static_cast<size_t>(std::max(
               1, fluxCapacityBusyPeriods.load(std::memory_order_relaxed)));
@@ -796,12 +813,41 @@ void Scheduler::rollFluxCapacity(int64_t nowUs,
             fluxObservedCapacitySlots.store(
               std::clamp(busyHeldUs / busySpanUs, 1.0, fluxExecutorCap()),
               std::memory_order_relaxed);
-            SPDLOG_DEBUG("Flux {} busy: {:.1f} ms queue wait over {} starts, "
-                         "{:.1f} batches running on average",
+            SPDLOG_DEBUG("Flux {} saturated: {:.1f} ms queue wait over {} "
+                         "starts, {:.1f} batches running on average",
                          thisHost,
                          waitCount > 0 ? waitSumUs / 1000.0 / waitCount : 0.0,
                          waitCount,
                          occupiedUs / periodUs);
+        } else if (fluxDynamicCapacityOn()) {
+            // Not saturated: what it last measured stands for
+            // fluxCapacityRecoverPeriods periods in a row. From then on,
+            // each moves it halfway to the cap, and the saturated periods it
+            // came from are dropped, so that the next one measures it
+            // afresh. The planner then sends it more; if it cannot carry
+            // that, it is saturated again, and measured.
+            fluxCalmPeriods++;
+            int recoverAfter =
+              fluxCapacityRecoverPeriods.load(std::memory_order_relaxed);
+            double observed =
+              fluxObservedCapacitySlots.load(std::memory_order_relaxed);
+            double cap = fluxExecutorCap();
+            if (recoverAfter > 0 && fluxCalmPeriods >= recoverAfter &&
+                observed > 0 && observed < cap) {
+                double raised = observed + (cap - observed) / 2;
+                if (cap - raised < 0.5) {
+                    raised = cap;
+                }
+                fluxBusyPeriods.clear();
+                fluxObservedCapacitySlots.store(raised,
+                                                std::memory_order_relaxed);
+                SPDLOG_DEBUG("Flux {} not saturated for {} periods: capacity "
+                             "{:.1f} -> {:.1f} slots",
+                             thisHost,
+                             fluxCalmPeriods,
+                             observed,
+                             raised);
+            }
         }
     }
 
@@ -1038,14 +1084,12 @@ Scheduler::FluxWorkerWork Scheduler::fluxWorkerWorkOf()
 }
 
 faabric::batch_scheduler::StateAwareScheduler::FluxLocalWork
-Scheduler::fluxLocalWorkOf()
+Scheduler::fluxLocalWorkOf(double horizonUs)
 {
     // Its demand, as the planner counts it: all that is queued here, and the
-    // stateful requests bound to arrive before the next round, scaled by how
-    // the input rate has moved. Stateless requests still to arrive are
-    // decided as they come, against this.
-    double horizonUs =
-      (fluxRebalancePeriod > 0 ? fluxRebalancePeriod : 1000) * 1000.0;
+    // stateful requests bound to arrive over `horizonUs`, scaled by how the
+    // input rate has moved. Stateless requests still to arrive are decided
+    // as they come, against this.
     auto workerWork = fluxWorkerWorkOf();
     faabric::batch_scheduler::StateAwareScheduler::FluxLocalWork work;
     work.demandUs = workerWork.queuedUs +
@@ -1062,9 +1106,23 @@ faabric::FluxRoom Scheduler::fluxRoomNow()
         decentralScheduler.isPheromone()) {
         return room;
     }
-    auto work = fluxLocalWorkOf();
-    room.set_roomus(work.capacityUs - work.demandUs);
+    // Its slots less the demand on them (fluxLocalWorkOf): over a
+    // rebalancing period, for the planning; over the admission window, for
+    // routing, with the slots the stateful work bound to arrive leaves free,
+    // which that room grows back at.
+    double horizonUs =
+      (fluxRebalancePeriod > 0 ? fluxRebalancePeriod : 1000) * 1000.0;
+    double tauUs = decentralScheduler.fluxAdmitWaitUs();
+    auto workerWork = fluxWorkerWorkOf();
+    double pinnedSlots =
+      decentralScheduler.fluxInputRateScale() * workerWork.pinnedUsPerSec / 1e6;
+    double slots = fluxCapacitySlotsNow();
+    double spareSlots = slots - pinnedSlots;
+    room.set_roomus(spareSlots * horizonUs - workerWork.queuedUs);
     room.set_busy(fluxBusyLastPeriod.load(std::memory_order_relaxed));
+    room.set_admitus(spareSlots * tauUs - workerWork.queuedUs);
+    room.set_spareslots(spareSlots);
+    room.set_capacityslots(slots);
     return room;
 }
 
@@ -2439,12 +2497,32 @@ void Scheduler::resetParameter(std::string key, int32_t value)
                                       std::memory_order_relaxed);
         SPDLOG_INFO("Reset flux_capacity_busy_periods parameter to : {}",
                     value);
-    } else if (key == "flux_busy_wait_ms") {
-        // ModeFlux: the mean queue wait (ms) over a period from which a
-        // worker counts as busy, and what it ran then as its capacity.
-        // Default 50.
-        fluxBusyWaitMs.store(std::max(0, value), std::memory_order_relaxed);
-        SPDLOG_INFO("Reset flux_busy_wait_ms parameter to : {}", value);
+    } else if (key == "flux_capacity_recover_periods") {
+        // ModeFlux: after how many periods in a row not busy a worker's
+        // capacity reading starts moving back towards its executor cap,
+        // halfway each period. Default 3; 0 keeps a reading until the next
+        // busy period.
+        fluxCapacityRecoverPeriods.store(std::max(0, value),
+                                         std::memory_order_relaxed);
+        SPDLOG_INFO("Reset flux_capacity_recover_periods parameter to : {}",
+                    value);
+    } else if (key == "flux_admit_wait_ms" || key == "flux_busy_wait_ms") {
+        // ModeFlux: the admission window (ms). Routing sends a worker only
+        // what it would start within it; a worker whose requests waited
+        // longer on average over a period is busy: it takes no merge, and,
+        // if saturated too, what it ran is its capacity. Default 20.
+        // flux_busy_wait_ms is the old name.
+        fluxBusyWaitMs.store(std::max(1, value), std::memory_order_relaxed);
+        decentralScheduler.setFluxAdmitWaitMs(value);
+        SPDLOG_INFO("Reset {} parameter to : {}", key, value);
+    } else if (key == "flux_saturated_occupancy_pct") {
+        // ModeFlux: the share (%) of its executor cap a busy worker must
+        // have held over a period for what it ran to count as its capacity.
+        // Default 70; 0 measures every busy period.
+        fluxSaturatedOccupancyPct.store(std::clamp(value, 0, 100),
+                                        std::memory_order_relaxed);
+        SPDLOG_INFO("Reset flux_saturated_occupancy_pct parameter to : {}",
+                    value);
     } else if (key == "flux_worker_executors") {
         // ModeFlux: the most batches a worker runs at once, over all its
         // queues. 0 (default): no cap beyond max_executors per paridx.

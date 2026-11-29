@@ -545,11 +545,13 @@ class Scheduler
     faabric::batch_scheduler::StateAwareScheduler::FluxLocalLoad
     fluxLocalLoadOf(const std::string& userFuncPar);
 
-    // What the StateAwareScheduler reads about this worker as a whole when
-    // routing chained requests: the executor time queued here and expected
-    // to arrive, against its executor slots over a rebalancing period.
+    // What the StateAwareScheduler reads about this worker as a whole: the
+    // executor time queued here and expected to arrive over `horizonUs`,
+    // against its executor slots over it. Routing chained requests reads it
+    // over the admission window, the room it replies with over a
+    // rebalancing period.
     faabric::batch_scheduler::StateAwareScheduler::FluxLocalWork
-    fluxLocalWorkOf();
+    fluxLocalWorkOf(double horizonUs);
 
     // ModeFlux: this worker's work, in executor time, each request with the
     // stateless requests it will set off here: what is queued, and per
@@ -882,21 +884,29 @@ class Scheduler
     // ModeFlux: how many executors this worker can keep running. A worker
     // is busy over a period when the requests it started then waited for a
     // run slot fluxBusyWaitMs or more on average -- or none started while
-    // some waited. While busy it runs as many executors as it can, whatever
-    // holds it back, so the batches it ran on average over its busy periods
-    // are what it can carry: the capacity is that average over the last
-    // fluxCapacityBusyPeriods of them, kept when it is not busy -- an idle
-    // worker shows nothing new. Until the first, nothing says it cannot run
-    // its executor cap (fluxExecutorCap).
+    // some waited -- and saturated when it is busy and also held
+    // fluxSaturatedOccupancyPct of its executor cap over the period. Busy
+    // goes into the room it reports and its merges; saturated alone
+    // measures. Saturated, it runs as many executors as it can, so the
+    // batches it ran on average over its saturated periods are what it can
+    // carry: the capacity is that average over the last
+    // fluxCapacityBusyPeriods of them, kept when it is not saturated -- an
+    // idle worker shows nothing new -- until it has not been saturated for
+    // fluxCapacityRecoverPeriods periods in a row: then it moves towards the
+    // cap. Until the first, nothing says it cannot run its executor cap
+    // (fluxExecutorCap).
     // CPU is not consulted: locks and state keep cores idle however many
     // executors run. Reset by flushes.
     //
     // Queue waits of the requests started since the last period closed.
     std::atomic<int64_t> fluxQueueWaitSumUs{ 0 };
     std::atomic<int64_t> fluxQueueWaitCount{ 0 };
-    // flux_busy_wait_ms.
-    std::atomic<int> fluxBusyWaitMs{ 50 };
-    // flux_capacity_busy_periods, and the last that many busy periods:
+    // flux_admit_wait_ms (alias flux_busy_wait_ms): the admission window,
+    // here the mean wait from which a worker is busy.
+    std::atomic<int> fluxBusyWaitMs{ 20 };
+    // flux_saturated_occupancy_pct.
+    std::atomic<int> fluxSaturatedOccupancyPct{ 70 };
+    // flux_capacity_busy_periods, and the last that many saturated periods:
     // their length and the executor time held over each (us). Under
     // fluxParidxRunMx.
     std::atomic<int> fluxCapacityBusyPeriods{ 5 };
@@ -904,8 +914,17 @@ class Scheduler
     // The last period closed: whether busy, and its mean queue wait (us).
     std::atomic<bool> fluxBusyLastPeriod{ false };
     std::atomic<double> fluxQueueWaitLastUs{ 0 };
-    // The capacity last observed so (slots); 0 until the first busy period.
+    // The capacity last observed so (slots); 0 until the first saturated
+    // period.
     std::atomic<double> fluxObservedCapacitySlots{ 0 };
+    // flux_capacity_recover_periods: after that many periods in a row not
+    // saturated, and after each further one, the reading moves halfway to
+    // the cap, until a saturated period measures it again. 0 = never.
+    // Without it a low reading stays for good: no worker is sent more than
+    // it says it carries, so it is never saturated again.
+    std::atomic<int> fluxCapacityRecoverPeriods{ 3 };
+    // Periods in a row not saturated. Under fluxParidxRunMx.
+    int fluxCalmPeriods = 0;
 
     // The most executors this worker runs at once: its cap if it has one,
     // else what one operator may run (maxExecutors; K = M).

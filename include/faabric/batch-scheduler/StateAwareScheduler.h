@@ -203,6 +203,10 @@ class StateAwareScheduler : public BatchScheduler
     // scale). Inputs come in batches, so not much shorter than a few of them.
     static constexpr int kFluxInputRateWindowMs = 500;
 
+    // A worker's room for routing heard in a reply within this many
+    // admission windows stands when new stats arrive: it is fresher.
+    static constexpr int kFluxAdmitReplyWindows = 5;
+
     // One stats round, and what routing reads off it, worked out once when
     // the round arrives rather than for every request until the next.
     struct FluxClusterSnapshot
@@ -323,11 +327,12 @@ class StateAwareScheduler : public BatchScheduler
 
     /**
      * ModeFlux: a worker's demand -- every request queued there and every
-     * stateful request bound to arrive before its next rebalancing round,
-     * each with the stateless requests it will set off there, as the planner
+     * stateful request bound to arrive within the admission window, each
+     * with the stateless requests it will set off there, as the planner
      * counts it (demandWorkUsFlux) -- and what it can get through, its
-     * executor slots over that time. Stateless requests still to arrive are
-     * decided as they come, against these.
+     * executor slots over that window. Stateless requests still to arrive
+     * are decided as they come, against these: one stays if it would start
+     * within the window.
      */
     struct FluxLocalWork
     {
@@ -339,6 +344,54 @@ class StateAwareScheduler : public BatchScheduler
     void setFluxLocalWorkProvider(std::function<FluxLocalWork()> provider)
     {
         fluxLocalWork = std::move(provider);
+    }
+
+    /**
+     * ModeFlux: the admission window tau (flux_admit_wait_ms, default 20).
+     * Routing sends a request to a worker only while all it has there would
+     * start within tau: its room for routing is its spare slots -- those not
+     * taken by stateful work bound to arrive -- over tau, less the work
+     * queued there. Planning (excess, cover, rebalancing) still looks a
+     * whole round ahead. Also the mean wait from which a worker is busy.
+     */
+    void setFluxAdmitWaitMs(int value)
+    {
+        fluxAdmitWaitUsValue.store(std::max(1, value) * 1000.0,
+                                   std::memory_order_relaxed);
+    }
+    double fluxAdmitWaitUs() const
+    {
+        return fluxAdmitWaitUsValue.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * ModeFlux: a worker's room for routing as last heard (us of executor
+     * time), when, and the slots it frees it at: between replies it grows
+     * back at its spare slots, up to spare slots x tau.
+     */
+    struct FluxAdmit
+    {
+        double roomUs = 0;
+        double spareSlots = 0;
+        double capacitySlots = 0;
+        int64_t atUs = 0;
+    };
+    // From what a worker reported: its spare slots over `tauUs` less what is
+    // queued there.
+    static FluxAdmit fluxAdmitOf(const faabric::WorkerStats& workerStats,
+                                 double tauUs,
+                                 double inputRateScale,
+                                 int64_t nowUs)
+    {
+        FluxAdmit admit;
+        admit.capacitySlots = capacitySlotsFlux(workerStats);
+        admit.spareSlots =
+          admit.capacitySlots -
+          inputRateScale * workerStats.arrivalchainworkus() / 1e6;
+        admit.roomUs =
+          admit.spareSlots * tauUs - workerStats.queuedchainworkus();
+        admit.atUs = nowUs;
+        return admit;
     }
 
     // Pheromone (ModePheromone): whether this scheduler runs it.
@@ -393,21 +446,22 @@ class StateAwareScheduler : public BatchScheduler
      * operator spread over several workers back together, step by step, once
      * its load is low enough -- conservatively, performance first.
      *
-     * The target is the holder with most of it, then the least loaded.
-     * Holders hand theirs over smallest first, as many as the
-     * target can take: all of them onto one if the operator is light, onto
-     * one fewer worker if only part fits, the rest left for a later round. A
-     * holder takes part only if:
+     * The target is the holder with most of it, then the one with the most
+     * spare capacity after rebalancing: what this round's plans give it to
+     * cover other workers' excess counts as its load. Holders hand theirs
+     * over smallest first, as many as the target can take: all of them onto
+     * one if the operator is light, onto one fewer worker if only part
+     * fits, the rest left for a later round. A holder takes part only if:
      *  - the stats of the whole last kFluxMergeWindowSec are in, and in
-     *    every round of it the target would have got through its own work
-     *    and what is merged onto it, the stateless requests that sets off
-     *    downstream included, so those still run there: the recent peak,
-     *    not the current load, has to fit;
+     *    every round of it the target would have got through its own work,
+     *    what it covers this round and what is merged onto it, the
+     *    stateless requests that sets off downstream included, so those
+     *    still run there: the recent peak, not the current load, has to
+     *    fit;
      *  - neither it nor the target is short of executors in this round, and
      *    the target was not busy (WorkerStats.fluxBusy) in any
      *    round of the window;
-     *  - it takes part in no other merge this round, and the target is
-     *    not claimed this round to cover another worker's excess.
+     *  - it takes part in no other merge this round.
      * Operators go least spread first. Call after setClusterWorkerStats,
      * with the round's plans.
      */
@@ -619,11 +673,10 @@ class StateAwareScheduler : public BatchScheduler
         return fluxStaticPlacement.load(std::memory_order_relaxed) != 0;
     }
 
-    // The window a unit moved out and back in again counts as a ping-pong:
-    // that merges are checked against.
+    // The window a unit moved out and back in again counts as a ping-pong.
     static constexpr int fluxRemigrationWindowSec()
     {
-        return kFluxMergeWindowSec;
+        return kFluxRemigrationWindowSec;
     }
 
     /**
@@ -1127,9 +1180,19 @@ class StateAwareScheduler : public BatchScheduler
     // routing inputs.
     std::mutex fluxOffloadMx;
     std::map<std::string, double> fluxKnownRoomUs;
+    // Each worker's room for routing (FluxAdmit), under fluxOffloadMx: set
+    // from the stats where no reply came since the round before, and from
+    // every reply. A request goes to a worker only with room for it here and
+    // in fluxKnownRoomUs, which keeps what covers another's excess.
+    std::map<std::string, FluxAdmit> fluxAdmit;
+    std::atomic<double> fluxAdmitWaitUsValue{ 20000 };
+    // Its room for routing now, grown back since last heard; unbounded for a
+    // worker never heard of. Caller holds fluxOffloadMx.
+    double fluxAdmitRoomLocked(const std::string& ip, int64_t nowUs);
+    // Takes `us` of it. Caller holds fluxOffloadMx.
+    void drawFluxAdmitLocked(const std::string& ip, double us, int64_t nowUs);
     // Planner only: each worker's capacity over the period (us of executor
-    // time) as of the last plan, to rank workers by load, rho = 1 - room /
-    // capacity, when none has room for an input.
+    // time) as of the last plan.
     std::map<std::string, double> fluxCapacityUs;
     // Bumped whenever fluxCapacityUs changes, for what caches it.
     uint64_t fluxCapacityGen = 0;
@@ -1423,12 +1486,13 @@ class StateAwareScheduler : public BatchScheduler
     static constexpr int kChainedCostWindowSec = 10;
 
     // ModeFlux, planner only: the stats rounds of the last
-    // kFluxMergeWindowSec, oldest first, for planFluxMerges. The window is
-    // the planner's metrics window, as for chained-call costs.
-    static constexpr int kFluxMergeWindowSec = kChainedCostWindowSec;
-    static_assert(kFluxCapacityWindowSec == kFluxMergeWindowSec,
-                  "a merge's backtest and the capacity it is checked against "
-                  "must cover the same span");
+    // kFluxMergeWindowSec, oldest first, for planFluxMerges: the span a
+    // merge is backtested over, and in which its target must not have been
+    // busy. Each round carries the capacity its worker reported then.
+    static constexpr int kFluxMergeWindowSec = 5;
+    // ModeFlux: a unit back on a worker within this long of leaving it is
+    // counted as a remigration (a ping-pong). Logged only.
+    static constexpr int kFluxRemigrationWindowSec = 10;
     std::mutex fluxHistoryMx;
     std::deque<std::shared_ptr<const FluxClusterSnapshot>> fluxHistory;
 

@@ -871,6 +871,24 @@ void StateAwareScheduler::setClusterWorkerStats(
         }
     }
 
+    // Each worker's room for routing, from these stats -- unless it replied
+    // within the last few windows, which says more than stats a round old.
+    if (scheduleMode == ModeFlux && !isPheromone()) {
+        double tauUs = fluxAdmitWaitUs();
+        double scale = fluxInputRateScale();
+        std::lock_guard<std::mutex> lock(fluxOffloadMx);
+        if (stats.empty()) {
+            fluxAdmit.clear();
+        }
+        for (const auto& [ip, workerStats] : stats) {
+            auto it = fluxAdmit.find(ip);
+            if (it == fluxAdmit.end() ||
+                nowUs - it->second.atUs >= kFluxAdmitReplyWindows * tauUs) {
+                fluxAdmit[ip] = fluxAdmitOf(workerStats, tauUs, scale, nowUs);
+            }
+        }
+    }
+
     auto snapshot = std::make_shared<FluxClusterSnapshot>();
     snapshot->stats = std::move(stats);
     snapshot->roundUs = roundUs;
@@ -1376,9 +1394,10 @@ void StateAwareScheduler::planFluxMerges(
                valueOf(round.demandUs, ip) + extraUs <= capacityUs;
     };
 
-    // Whether `ip` was busy -- its requests waited flux_busy_wait_ms on
-    // average -- in any round of the window. Such a worker takes no merge:
-    // it has shown it is short already.
+    // Whether `ip` was busy -- its requests waited longer than the
+    // admission window (flux_admit_wait_ms) on average -- in any round of
+    // the window. Such a worker takes no merge: it has shown it is short
+    // already.
     auto busyInWindow = [&history](const std::string& ip) {
         for (const auto& round : history) {
             auto it = round->stats.find(ip);
@@ -1397,11 +1416,6 @@ void StateAwareScheduler::planFluxMerges(
             holders[userFunc].emplace_back(ip, units);
         }
     }
-    auto loadOf = [&](const std::string& ip) {
-        double capacityUs = valueOf(now.capacityUs, ip);
-        return capacityUs > 0 ? valueOf(now.demandUs, ip) / capacityUs
-                              : std::numeric_limits<double>::infinity();
-    };
     struct Spread
     {
         std::string userFunc;
@@ -1432,15 +1446,19 @@ void StateAwareScheduler::planFluxMerges(
         return a.spreadUs < b.spreadUs;
     });
 
-    // Workers claimed this round to cover someone's excess take no merge:
-    // their room is spoken for.
-    std::set<std::string> covering;
+    // What each worker is given this round to cover others' excess: its
+    // load once rebalancing is done, so what a merge may add to on top.
+    std::map<std::string, double> coverOn;
     for (const auto& [ip, plan] : plans) {
-        for (int i = 0; i < plan.covertargets() && i < plan.preference_size();
-             i++) {
-            covering.insert(plan.preference(i));
+        for (const auto& [target, us] : plan.coverus()) {
+            coverOn[target] += us;
         }
     }
+    // Room left after rebalancing in this round.
+    auto spareOf = [&](const std::string& ip) {
+        return valueOf(now.capacityUs, ip) - valueOf(now.demandUs, ip) -
+               valueOf(coverOn, ip);
+    };
 
     std::set<std::string> involved;
     for (const auto& spread : spreads) {
@@ -1451,19 +1469,20 @@ void StateAwareScheduler::planFluxMerges(
         }
 
         // Where it could go: where most of it already is, which moves the
-        // least state; then the least loaded.
+        // least state; then the most room left after rebalancing.
         auto targets = spread.holding;
         std::sort(
           targets.begin(), targets.end(), [&](const auto& a, const auto& b) {
               if (a.second != b.second) {
                   return a.second > b.second;
               }
-              return loadOf(a.first) < loadOf(b.first);
+              return spareOf(a.first) > spareOf(b.first);
           });
 
         for (const auto& [target, targetUnits] : targets) {
-            if (involved.contains(target) || covering.contains(target) ||
-                !keepsUp(now, target, 0) || busyInWindow(target)) {
+            double targetCoverUs = valueOf(coverOn, target);
+            if (involved.contains(target) ||
+                !keepsUp(now, target, targetCoverUs) || busyInWindow(target)) {
                 continue;
             }
 
@@ -1487,12 +1506,13 @@ void StateAwareScheduler::planFluxMerges(
                       });
 
             // Take them on one at a time while the target would still have
-            // got through all of it, downstream included, in every round of
-            // the window: three onto one if it is light, three onto two if
-            // only part fits, the rest left for a later round. The share of
-            // the operator a set of units carried in an earlier round, when
-            // it may have sat elsewhere, is taken as their share of the
-            // units it has off the target now.
+            // got through all of it, downstream included, and what it covers
+            // this round, in every round of the window: three onto one if it
+            // is light, three onto two if only part fits, the rest left for
+            // a later round. The share of the operator a set of units
+            // carried in an earlier round, when it may have sat elsewhere,
+            // is taken as their share of the units it has off the target
+            // now.
             int unitsOff = unitsTotal - targetUnits;
             std::vector<std::string> sources;
             int unitsMoving = 0;
@@ -1512,7 +1532,7 @@ void StateAwareScheduler::planFluxMerges(
                               round->opChainWorkUs, ip, userFunc);
                         }
                     }
-                    double addedUs = fraction * offUs;
+                    double addedUs = fraction * offUs + targetCoverUs;
                     if (!keepsUp(*round, target, addedUs)) {
                         fits = false;
                         break;
@@ -1597,16 +1617,53 @@ void StateAwareScheduler::drawFluxRoom(const std::string& target, double us)
     }
 }
 
+double StateAwareScheduler::fluxAdmitRoomLocked(const std::string& ip,
+                                                int64_t nowUs)
+{
+    auto it = fluxAdmit.find(ip);
+    if (it == fluxAdmit.end()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const FluxAdmit& admit = it->second;
+    // Its queue drains at its capacity while stateful work bound to arrive
+    // keeps coming: the room grows back at its spare slots, up to what the
+    // window holds.
+    double spare = std::max(0.0, admit.spareSlots);
+    double grown =
+      admit.roomUs +
+      spare * static_cast<double>(std::max<int64_t>(0, nowUs - admit.atUs));
+    return std::min(grown, std::max(admit.roomUs, spare * fluxAdmitWaitUs()));
+}
+
+void StateAwareScheduler::drawFluxAdmitLocked(const std::string& ip,
+                                              double us,
+                                              int64_t nowUs)
+{
+    auto it = fluxAdmit.find(ip);
+    if (it == fluxAdmit.end()) {
+        return;
+    }
+    it->second.roomUs = fluxAdmitRoomLocked(ip, nowUs) - us;
+    it->second.atUs = nowUs;
+}
+
 void StateAwareScheduler::noteFluxRoom(const std::string& target,
                                        const faabric::FluxRoom& room)
 {
     // Kept below zero when over capacity: no one sends where room is short
-    // of the work anyway, and the planner, when no worker has room, ranks
-    // them by how far over they are. A saturated worker has none.
+    // of the work anyway. Not cut for being busy: the room counts all that
+    // is queued there already, and a worker sent nothing for a whole round
+    // after a burst would only stand idle.
     {
         std::lock_guard<std::mutex> lock(fluxOffloadMx);
-        fluxKnownRoomUs[target] =
-          room.busy() ? std::min(0.0, room.roomus()) : room.roomus();
+        fluxKnownRoomUs[target] = room.roomus();
+        if (room.capacityslots() > 0) {
+            auto& admit = fluxAdmit[target];
+            admit.roomUs = room.admitus();
+            admit.spareSlots = room.spareslots();
+            admit.capacitySlots = room.capacityslots();
+            admit.atUs = faabric::util::getGlobalClock().epochMicros();
+        }
     }
     // The target forwarded some of what it was sent: the units it named have
     // moved on, so the next request for them goes straight there.
@@ -1755,9 +1812,10 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
         }
 
         // It stays if a run slot is free -- it starts at once -- or if this
-        // worker still gets through it, with all it has and means to run
-        // here (its demand) and everything this pass kept, before its next
-        // round. Only a worker short of executors sends work on.
+        // worker would still start it, with all it has and means to run
+        // here (its demand) and everything this pass kept, within the
+        // admission window. Only a worker that would keep it waiting longer
+        // sends work on.
         {
             int& kept = fluxKeptThisPass[queueKey];
             bool slotFree = local.queued + kept < local.freeRequests;
@@ -1788,8 +1846,10 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
         int tier = -1;
         {
             std::lock_guard<std::mutex> lock(fluxOffloadMx);
+            int64_t nowUs = faabric::util::getGlobalClock().epochMicros();
             // Never what was given to cover this worker's excess and not
-            // moved yet: that is for its backlog.
+            // moved yet: that is for its backlog. And no more than the
+            // target starts within the admission window.
             auto roomOf = [&](const std::string& ip, int tier) {
                 (void)tier;
                 if (ip == localHost || !hostMap.contains(ip)) {
@@ -1798,8 +1858,10 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
                 auto it = fluxKnownRoomUs.find(ip);
                 double us = it == fluxKnownRoomUs.end() ? 0.0 : it->second;
                 auto coverIt = fluxCoverLeftUs.find(ip);
-                return coverIt == fluxCoverLeftUs.end() ? us
-                                                        : us - coverIt->second;
+                if (coverIt != fluxCoverLeftUs.end()) {
+                    us -= coverIt->second;
+                }
+                return std::min(us, fluxAdmitRoomLocked(ip, nowUs));
             };
             auto presenceOf = [&](const std::string& ip) {
                 int sent = 0;
@@ -1828,6 +1890,7 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
             if (!target.empty()) {
                 double& roomUs = fluxKnownRoomUs[target];
                 roomUs = std::max(0.0, roomUs - workUs);
+                drawFluxAdmitLocked(target, workUs, nowUs);
             }
         }
         (target.empty() ? fluxRoutedHeld
@@ -1890,17 +1953,22 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
     bool affinity = !fluxDisabled(kFluxDisableAffinity);
     double workUs = cache.workUs;
 
-    // Each host's room as last known: its capacity over the period less its
-    // demand, as of the stats round, then taken down by what this planner
-    // sends it and replaced by the host's reply to each send -- which also
-    // counts what other workers have sent it meanwhile.
+    // Each host's room as last known, twice over: over the period -- its
+    // capacity less its demand, room given to cover a worker's excess
+    // counting as load -- and for routing, over the admission window tau --
+    // its spare slots over tau less what is queued there, grown back since
+    // last heard (fluxAdmitRoomLocked). Both are as of the stats round, then
+    // taken down by what this planner sends it and replaced by the host's
+    // reply to each send -- which also counts what other workers have sent
+    // it meanwhile.
     //
-    // The input goes to the first host with room for it: the one with most
-    // of the operator there, then one with warm executors for it, then the
-    // one with the most room. An operator thus fills one host before it
-    // spills onto the next. Only if no host has room does it go to the one
-    // least loaded for its capacity, rho = D / C~ = 1 - room / C~ -- room
-    // given to cover a worker's excess counting as load.
+    // The input goes to the first host with room for it in both: the one
+    // with most of the operator there, then one with warm executors for it,
+    // then the one with the most room for routing. An operator thus fills
+    // one host -- up to tau of queueing, not a whole period of it -- before
+    // it spills onto the next. Only if no host has room does it go to the
+    // one least loaded for its capacity, rho = D / C~ = 1 - room / C~, by
+    // whichever of the two rooms is the tighter.
     //
     // Picked and drawn in one go, under fluxAssignedMx and, nested in it,
     // fluxOffloadMx.
@@ -1930,6 +1998,8 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
     std::tuple<int, bool, double> chosenKey{ 0, false, 0 };
     const std::string* leastLoaded = nullptr;
     double leastRho = std::numeric_limits<double>::infinity();
+    int64_t nowUs = faabric::util::getGlobalClock().epochMicros();
+    double tauUs = fluxAdmitWaitUs();
     for (const auto& host : cache.hosts) {
         const std::string& ip = *host.ip;
         auto roomIt = fluxKnownRoomUs.find(ip);
@@ -1937,22 +2007,28 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
             continue;
         }
         double hostRoomUs = roomIt->second;
+        double admitUs = fluxAdmitRoomLocked(ip, nowUs);
         double rho = host.capacityUs > 0
                        ? 1.0 - hostRoomUs / host.capacityUs
                        : std::numeric_limits<double>::infinity();
+        auto admitIt = fluxAdmit.find(ip);
+        if (admitIt != fluxAdmit.end() && admitIt->second.capacitySlots > 0) {
+            rho = std::max(
+              rho, 1.0 - admitUs / (admitIt->second.capacitySlots * tauUs));
+        }
         if (leastLoaded == nullptr || rho < leastRho) {
             leastRho = rho;
             leastLoaded = &ip;
         }
-        if (hostRoomUs < workUs) {
+        if (hostRoomUs < workUs || admitUs < workUs) {
             continue;
         }
 
         // How much of the operator is there already -- what this round
         // routed there included, which the snapshot does not show yet --
-        // then warm executors, then room: the order the workers place by
-        // too.
-        std::tuple<int, bool, double> key{ 0, false, hostRoomUs };
+        // then warm executors, then room for routing: the order the workers
+        // place by too.
+        std::tuple<int, bool, double> key{ 0, false, admitUs };
         if (affinity) {
             int routedHere = 0;
             auto assignedIt = fluxAssignedSinceStats.find(ip);
@@ -1962,7 +2038,7 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
                     routedHere = it->second;
                 }
             }
-            key = { host.presence + routedHere, host.warm, hostRoomUs };
+            key = { host.presence + routedHere, host.warm, admitUs };
         }
         if (chosen == nullptr || key > chosenKey) {
             chosen = &ip;
@@ -1982,6 +2058,7 @@ std::string StateAwareScheduler::scheduleStatelessMessageFlux(
     }
     fluxAssignedSinceStats[*chosen][queueKey]++;
     fluxKnownRoomUs[*chosen] -= workUs;
+    drawFluxAdmitLocked(*chosen, workUs, nowUs);
     return *chosen;
 }
 
@@ -6765,6 +6842,7 @@ void StateAwareScheduler::resetScheduler()
         fluxCoverTargets = 0;
         fluxSpareTargetsAdvised = 0;
         fluxCoverLeftUs.clear();
+        fluxAdmit.clear();
         fluxInputScale.store(1.0, std::memory_order_relaxed);
     }
     fluxRoutedSpare.store(0, std::memory_order_relaxed);

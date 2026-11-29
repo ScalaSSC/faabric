@@ -741,4 +741,12 @@ message FluxRoom
   // same rebalancing round as its unit -- the sender is stale on all of
   // them alike. The receiver keeps each one whose epoch is newer.
   repeated ShardMove moves = 3;
+  // Its room for routing: how much more work (us of executor time) it can
+  // take and still start all it has within the admission window
+  // (flux_admit_wait_ms) -- its spare slots over the window less what is
+  // queued -- the slots not taken by stateful work bound to arrive, which
+  // that room frees up at, and its capacity. Set when capacitySlots > 0.
+  double admitUs = 4;
+  double spareSlots = 5;
+  double capacitySlots = 6;
 }
