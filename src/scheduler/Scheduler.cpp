@@ -764,8 +764,8 @@ void Scheduler::rollFluxCapacity(int64_t nowUs,
 {
     // The period just closed: busy if what started then waited
     // fluxBusyWaitMs on average, or nothing started while requests waited.
-    // Busy says only that requests wait here: it is what the room this
-    // worker reports and its merges go by. Saturated is busy with
+    // Busy says only that requests wait here: it is what this worker's
+    // excess (excessWorkUsFlux) and its merges go by. Saturated is busy with
     // fluxSaturatedOccupancyPct of its executor cap held over the period:
     // requests waited although it ran about all it can. Only then are the
     // batches it ran what it can carry. Requests that wait while executors
@@ -2513,8 +2513,9 @@ void Scheduler::resetParameter(std::string key, int32_t value)
     } else if (key == "flux_admit_wait_ms" || key == "flux_busy_wait_ms") {
         // ModeFlux: the admission window (ms). Routing sends a worker only
         // what it would start within it; a worker whose requests waited
-        // longer on average over a period is busy: it takes no merge, and,
-        // if saturated too, what it ran is its capacity. Default 20.
+        // longer on average over a period is busy: it sheds at least what
+        // is queued on it (excessWorkUsFlux), takes no merge, and, if
+        // saturated too, what it ran is its capacity. Default 20.
         // flux_busy_wait_ms is the old name.
         fluxBusyWaitMs.store(std::max(1, value), std::memory_order_relaxed);
         decentralScheduler.setFluxAdmitWaitMs(value);
@@ -3875,23 +3876,23 @@ void Scheduler::rebalanceFlux()
     //
     //   U = queued work + stateful work bound to arrive,   X = U - C~
     //
-    // in executor time, each request with the stateless requests it sets off
-    // here. Stateless requests still to arrive are left out: routing sends
-    // them elsewhere. In time is twice over: before its next round, and
-    // within the admission window delta -- what is queued here and would not
-    // start within it, X_delta = Q - (c - r) delta, is excess too, so that a
-    // worker that keeps others' requests waiting sheds, even when it would
-    // get through them all before the round is out. The planner reckons the
-    // same of it from its stats (planFluxOffload), and covers it.
+    // in executor time over the round, each request with the stateless
+    // requests it sets off here. Stateless requests still to arrive are left
+    // out: routing sends them elsewhere. Busy over its last period -- its
+    // requests waited the admission window or longer on average -- X is at
+    // least all that is queued here (excessWorkUsFlux): the stateful
+    // requests it was sent were held back by its own queue, so U falls short
+    // of what it has to get through, and it sheds even when it would get
+    // through U before the round is out. The planner reckons the same of it
+    // from its stats (planFluxOffload), and covers it.
     auto workerWork = fluxWorkerWorkOf();
-    double excessUs = workerWork.queuedUs +
-                      inputRateScale * workerWork.pinnedUsPerSec * horizonSec -
-                      capacityUs;
-    double tauUs = decentralScheduler.fluxAdmitWaitUs();
-    double admitExcessUs =
+    bool busy = fluxBusyLastPeriod.load(std::memory_order_relaxed);
+    double excessUs = StateAwareScheduler::excessWorkUsFlux(
       workerWork.queuedUs +
-      inputRateScale * workerWork.pinnedUsPerSec * tauUs / 1e6 - slots * tauUs;
-    excessUs = std::max(excessUs, admitExcessUs);
+        inputRateScale * workerWork.pinnedUsPerSec * horizonSec,
+      capacityUs,
+      workerWork.queuedUs,
+      busy);
     // What this round moves: the excess, as far as the planner provided for.
     double goalUs = std::min(std::max(0.0, excessUs), coverTotalUs);
     int budgetRequests = fluxMigrateRequests;
@@ -4135,10 +4136,9 @@ void Scheduler::rebalanceFlux()
     // Load here now, and on `ip` once it has taken `extraUs` more on top of
     // what it reported and what this round already sends it: what a worker
     // has to get through before the next round, each request with what it
-    // sets off there, over what it can.
-    double demandHereUs = workerWork.queuedUs + inputRateScale *
-                                                  workerWork.pinnedUsPerSec *
-                                                  horizonSec;
+    // sets off there, over what it can -- here, as its excess counts it: a
+    // busy worker is loaded at least to capacity plus its queue.
+    double demandHereUs = capacityUs + excessUs;
     double loadNow = capacityUs > 0 ? demandHereUs / capacityUs
                                     : std::numeric_limits<double>::infinity();
     auto targetLoad = [&](const std::string& ip, double extraUs) {
@@ -4258,8 +4258,7 @@ void Scheduler::rebalanceFlux()
         mergeTo = std::move(fluxMergeAdvice);
         fluxMergeAdvice.clear();
     }
-    bool calm =
-      excessUs <= 0 && !fluxBusyLastPeriod.load(std::memory_order_relaxed);
+    bool calm = excessUs <= 0 && !busy;
     if (decentralScheduler.fluxStatePinned()) {
         mergeTo.clear();
     }

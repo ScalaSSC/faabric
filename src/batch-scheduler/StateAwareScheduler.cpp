@@ -1115,21 +1115,21 @@ StateAwareScheduler::planFluxOffload(const FluxClusterSnapshot& snapshot,
     std::vector<Worker> workers;
     std::map<std::string, double> roomUs;
     std::map<std::string, double> capacityOf;
-    // A worker whose queue would not all start within the admission window
-    // is short by what would not, even with room over the period: it takes
-    // nothing, and is covered to shed it (rebalanceFlux reckons the same).
-    double tauUs = fluxAdmitWaitUs();
+    // A worker plans with its excess (excessWorkUsFlux): one busy over its
+    // last period is short by at least what is queued on it, even with room
+    // over the round -- it takes nothing, and is covered to shed it
+    // (rebalanceFlux reckons the same). Routing goes by its room without
+    // that.
     for (const auto& [ip, workerStats] : stats) {
         double capacityUs = capacitySlotsFlux(workerStats) * horizonUs;
         capacityOf[ip] = capacityUs;
         double demandUs = demandWorkUsFlux(workerStats, horizonUs, scale);
-        double planRoomUs = capacityUs - demandUs;
-        double admitRoomUs = fluxAdmitOf(workerStats, tauUs, scale, 0).roomUs;
-        if (admitRoomUs < 0) {
-            planRoomUs = std::min(planRoomUs, admitRoomUs);
-        }
+        double planRoomUs = -excessWorkUsFlux(demandUs,
+                                              capacityUs,
+                                              workerStats.queuedchainworkus(),
+                                              workerStats.fluxbusy());
         workers.push_back({ ip, planRoomUs, workers.size() });
-        roomUs[ip] = planRoomUs;
+        roomUs[ip] = capacityUs - demandUs;
     }
     std::map<std::string, faabric::FluxOffloadPlan> plans;
     if (workers.empty()) {
@@ -1411,10 +1411,13 @@ void StateAwareScheduler::planFluxMerges(
     // admission window (flux_admit_wait_ms) on average -- in any round of
     // the window. Such a worker takes no merge: it has shown it is short
     // already.
-    auto busyInWindow = [&history](const std::string& ip) {
+    auto busyIn = [](const FluxClusterSnapshot& round, const std::string& ip) {
+        auto it = round.stats.find(ip);
+        return it != round.stats.end() && it->second.fluxbusy();
+    };
+    auto busyInWindow = [&history, &busyIn](const std::string& ip) {
         for (const auto& round : history) {
-            auto it = round->stats.find(ip);
-            if (it != round->stats.end() && it->second.fluxbusy()) {
+            if (busyIn(*round, ip)) {
                 return true;
             }
         }
@@ -1499,12 +1502,14 @@ void StateAwareScheduler::planFluxMerges(
                 continue;
             }
 
-            // Those that may hand theirs over: not short themselves and in
-            // no other merge this round. The smallest first.
+            // Those that may hand theirs over: neither short nor busy
+            // themselves -- a busy one sheds (excessWorkUsFlux) and takes no
+            // merge advice (rebalanceFlux) -- and in no other merge this
+            // round. The smallest first.
             std::vector<std::pair<std::string, int>> candidates;
             for (const auto& [source, units] : spread.holding) {
                 if (source == target || involved.contains(source) ||
-                    !keepsUp(now, source, 0)) {
+                    !keepsUp(now, source, 0) || busyIn(now, source)) {
                     continue;
                 }
                 candidates.emplace_back(source, units);

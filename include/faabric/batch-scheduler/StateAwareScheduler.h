@@ -179,6 +179,30 @@ class StateAwareScheduler : public BatchScheduler
     }
 
     /**
+     * ModeFlux: a worker's excess -- what of its demand it cannot get
+     * through in time, in executor time; below zero, its room -- from its
+     * demand and capacity over the same horizon and the work queued on it
+     * (queuedchainworkus). What its demand exceeds its capacity by; and if
+     * it was busy over its last period -- its requests waited the admission
+     * window or longer on average before they started -- at least all that
+     * is queued on it: it had no capacity to spare then, and the stateful
+     * requests it was sent were held back by its own queue, so what they
+     * show of its demand falls short of it. So it sheds what keeps requests
+     * waiting, takes nothing, and how much it sheds is reckoned over the
+     * round, as everything planning does. Routing goes by its room without
+     * this (noteFluxRoom): a request it would start within the admission
+     * window may still go there.
+     */
+    static double excessWorkUsFlux(double demandUs,
+                                   double capacityUs,
+                                   double queuedUs,
+                                   bool busy)
+    {
+        double excessUs = demandUs - capacityUs;
+        return busy ? std::max(excessUs, queuedUs) : excessUs;
+    }
+
+    /**
      * ModeFlux: the executor slots a worker is taken to have, as it
      * reported them (fluxCapacitySlots): as many executors as it kept
      * running while requests waited for a slot over the last
@@ -352,7 +376,8 @@ class StateAwareScheduler : public BatchScheduler
      * start within tau: its room for routing is its spare slots -- those not
      * taken by stateful work bound to arrive -- over tau, less the work
      * queued there. Planning (excess, cover, rebalancing) still looks a
-     * whole round ahead. Also the mean wait from which a worker is busy.
+     * whole round ahead. Also the mean wait from which a worker is busy, and
+     * then sheds at least what is queued on it (excessWorkUsFlux).
      */
     void setFluxAdmitWaitMs(int value)
     {
@@ -459,9 +484,9 @@ class StateAwareScheduler : public BatchScheduler
      *    still run there, with fluxMergeMaxLoad of its capacity at most: the
      *    recent peak, not the current load, has to fit, with headroom --
      *    near capacity, the waits a merge adds cost more than it saves;
-     *  - neither it nor the target is short of executors in this round, and
-     *    the target was not busy (WorkerStats.fluxBusy) in any
-     *    round of the window;
+     *  - neither it nor the target is short of executors or busy
+     *    (WorkerStats.fluxBusy) in this round, and the target was not busy
+     *    in any round of the window;
      *  - it takes part in no other merge this round.
      * Operators go least spread first. Nothing with flux_merge off. Call
      * after setClusterWorkerStats, with the round's plans.
