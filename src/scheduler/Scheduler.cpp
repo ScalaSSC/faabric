@@ -4164,16 +4164,17 @@ void Scheduler::rebalanceFlux()
     // ---- Merges the planner advised: only in a calm round ----
     //
     // Every unit of the operator held here goes to the advised worker, which
-    // holds most of it. Only when this worker gets through all it has this
-    // round and was not busy the last -- performance first: a merge is never
-    // worth delaying a busy worker -- and only once per piece of advice.
+    // holds most of it. Only when this worker was not busy the last round --
+    // performance first: a merge is never worth delaying a busy worker --
+    // and moves no units this round to offload its state excess, as the
+    // planner advised it; and only once per piece of advice.
     std::map<std::string, std::string> mergeTo;
     {
         std::lock_guard<std::mutex> lock(fluxMergeMx);
         mergeTo = std::move(fluxMergeAdvice);
         fluxMergeAdvice.clear();
     }
-    bool calm = excessUs <= 0 && !busy;
+    bool calm = !busy && goalUs <= 0;
     if (decentralScheduler.fluxStatePinned()) {
         mergeTo.clear();
     }
@@ -4219,8 +4220,8 @@ void Scheduler::rebalanceFlux()
             shipment.merge = true;
         }
     } else if (!mergeTo.empty()) {
-        SPDLOG_DEBUG("Flux {} defers {} advised merges: it is short this "
-                     "round",
+        SPDLOG_DEBUG("Flux {} defers {} advised merges: it is busy or "
+                     "offloads state excess this round",
                      thisHost,
                      mergeTo.size());
     }

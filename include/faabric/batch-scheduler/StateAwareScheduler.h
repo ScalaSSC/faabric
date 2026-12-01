@@ -510,12 +510,16 @@ class StateAwareScheduler : public BatchScheduler
      * operator spread over several workers back together, step by step, once
      * its load is low enough -- conservatively, performance first.
      *
-     * The target is the holder with most of it, then the one with the most
-     * spare capacity after rebalancing: what this round's plans give it to
-     * cover other workers' excess counts as its load. Holders hand theirs
-     * over smallest first, as many as the target can take: all of them onto
-     * one if the operator is light, onto one fewer worker if only part
-     * fits, the rest left for a later round. A holder takes part only if:
+     * The target is the holder with most of it that can take some, then the
+     * one with the most spare capacity after rebalancing: what this round's
+     * plans give it to cover other workers' excess counts as its load. Only
+     * holders with no more units of it than the target hand theirs over, so
+     * a holding never goes to a smaller one and the biggest is never carried
+     * off; if it cannot take any, the smaller ones may still come together.
+     * Holders hand theirs over smallest first, as many as the target can
+     * take: all of them onto one if the operator is light, onto one fewer
+     * worker if only part fits, the rest left for a later round. A holder
+     * takes part only if:
      *  - the stats of the whole last kFluxMergeWindowSec are in, and in
      *    every round of it the target would have got through its own work,
      *    what it covers this round and what is merged onto it, the
@@ -523,9 +527,10 @@ class StateAwareScheduler : public BatchScheduler
      *    still run there, with fluxMergeMaxLoad of its capacity at most: the
      *    recent peak, not the current load, has to fit, with headroom --
      *    near capacity, the waits a merge adds cost more than it saves;
-     *  - neither it nor the target is short of executors or busy
-     *    (WorkerStats.fluxBusy) in this round, and the target was not busy
-     *    in any round of the window;
+     *  - the target is not short of executors this round and was not busy
+     *    (WorkerStats.fluxBusy) in any round of the window;
+     *  - it is not busy this round and does not offload state excess this
+     *    round (it has no cover targets);
      *  - it takes part in no other merge this round.
      * Operators go least spread first. Nothing with flux_merge off. Call
      * after setClusterWorkerStats, with the round's plans.

@@ -1506,7 +1506,11 @@ void StateAwareScheduler::planFluxMerges(
         }
 
         // Where it could go: where most of it already is, which moves the
-        // least state; then the most room left after rebalancing.
+        // least state; then the most room left after rebalancing. Only
+        // holders with no more of it than the target hand theirs over, so
+        // that a holding never goes to a smaller one: the biggest is never
+        // carried off, and if it cannot take any, the smaller ones may still
+        // come together on one of them.
         auto targets = spread.holding;
         std::sort(
           targets.begin(), targets.end(), [&](const auto& a, const auto& b) {
@@ -1523,14 +1527,19 @@ void StateAwareScheduler::planFluxMerges(
                 continue;
             }
 
-            // Those that may hand theirs over: neither short nor busy
-            // themselves -- a busy one sheds (excessWorkUsFlux) and takes no
-            // merge advice (rebalanceFlux) -- and in no other merge this
-            // round. The smallest first.
+            // Those that may hand theirs over: holding no more of it than the
+            // target, not busy this round -- a busy one sheds
+            // (excessWorkUsFlux) and takes no merge advice (rebalanceFlux) --
+            // not offloading state excess this round (no cover targets in its
+            // plan), and in no other merge this round. The smallest first.
             std::vector<std::pair<std::string, int>> candidates;
             for (const auto& [source, units] : spread.holding) {
-                if (source == target || involved.contains(source) ||
-                    !keepsUp(now, source, 0) || busyIn(now, source)) {
+                auto planIt = plans.find(source);
+                bool offloading =
+                  planIt != plans.end() && planIt->second.coverus_size() > 0;
+                if (source == target || units > targetUnits ||
+                    involved.contains(source) || busyIn(now, source) ||
+                    offloading) {
                     continue;
                 }
                 candidates.emplace_back(source, units);
