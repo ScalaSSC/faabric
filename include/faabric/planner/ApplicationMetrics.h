@@ -1043,6 +1043,115 @@ class ApplicationMetrics
         doc.AddMember("queueHeadAgeSummary", ageObj, alloc);
     }
 
+    // ModeFlux: the stateful operators (user_func): those any worker holds
+    // units of, or whose units were seen to move. Caller holds opMx.
+    std::set<std::string> fluxStatefulOps() const
+    {
+        std::set<std::string> ops;
+        for (const auto& [ip, workerNode] : clusterWorkerMetrics) {
+            for (const auto& [userFunc, units] : workerNode.heldUnits) {
+                ops.insert(userFunc);
+            }
+        }
+        for (const auto& [unitKey, epochs] : fluxUnitEpochs) {
+            ops.insert(operatorOfQueue(unitKey.substr(0, unitKey.rfind('#'))));
+        }
+        return ops;
+    }
+
+    // ModeFlux: how much the units of state moved over the run, for the
+    // cluster and per stateful operator (fluxUnitChurn): units held at the
+    // end, those that moved at least once and at least twice, moves in all
+    // (splits and merges alike), the most any one unit moved, and moves per
+    // unit per minute of the run. Caller holds opMx.
+    void addFluxUnitChurnMetrics(rapidjson::Document& doc) const
+    {
+        auto& alloc = doc.GetAllocator();
+        struct Churn
+        {
+            long long units = 0;
+            long long moved = 0;
+            long long movedTwice = 0;
+            long long moves = 0;
+            long long maxMoves = 0;
+        };
+        Churn cluster;
+        std::map<std::string, Churn> perOp;
+        for (const auto& [ip, workerNode] : clusterWorkerMetrics) {
+            for (const auto& [userFunc, units] : workerNode.heldUnits) {
+                perOp[userFunc].units += units;
+                cluster.units += units;
+            }
+        }
+        for (const auto& [unitKey, epochs] : fluxUnitEpochs) {
+            long long moves =
+              std::max<int64_t>(0, epochs.lastEpoch - epochs.baseEpoch);
+            if (moves == 0) {
+                continue;
+            }
+            std::string userFunc =
+              operatorOfQueue(unitKey.substr(0, unitKey.rfind('#')));
+            for (Churn* churn : { &perOp[userFunc], &cluster }) {
+                churn->moved++;
+                churn->movedTwice += moves >= 2 ? 1 : 0;
+                churn->moves += moves;
+                churn->maxMoves = std::max(churn->maxMoves, moves);
+            }
+        }
+        if (cluster.units == 0 && cluster.moved == 0) {
+            return;
+        }
+        double minutes =
+          runtimeMetricsHistory.empty()
+            ? 0.0
+            : static_cast<double>(runtimeMetricsHistory.rbegin()->first -
+                                  runtimeMetricsHistory.begin()->first + 1) /
+                60.0;
+
+        auto toJson = [&alloc, minutes](const Churn& churn) {
+            rapidjson::Value obj(rapidjson::kObjectType);
+            double units = static_cast<double>(churn.units);
+            obj.AddMember("units", static_cast<int64_t>(churn.units), alloc);
+            obj.AddMember(
+              "units_moved", static_cast<int64_t>(churn.moved), alloc);
+            obj.AddMember("units_moved_share",
+                          units > 0 ? churn.moved / units : 0.0,
+                          alloc);
+            obj.AddMember("units_moved_2plus",
+                          static_cast<int64_t>(churn.movedTwice),
+                          alloc);
+            obj.AddMember("units_moved_2plus_share",
+                          units > 0 ? churn.movedTwice / units : 0.0,
+                          alloc);
+            obj.AddMember("moves", static_cast<int64_t>(churn.moves), alloc);
+            obj.AddMember(
+              "max_moves", static_cast<int64_t>(churn.maxMoves), alloc);
+            obj.AddMember(
+              "moves_per_unit_per_min",
+              units > 0 && minutes > 0 ? churn.moves / units / minutes : 0.0,
+              alloc);
+            return obj;
+        };
+
+        rapidjson::Value churnObj(rapidjson::kObjectType);
+        churnObj.AddMember("cluster", toJson(cluster), alloc);
+        for (const auto& [userFunc, churn] : perOp) {
+            churnObj.AddMember(rapidjson::Value(userFunc.c_str(), alloc).Move(),
+                               toJson(churn),
+                               alloc);
+        }
+        doc.AddMember("fluxUnitChurn", churnObj, alloc);
+        SPDLOG_INFO("Flux unit churn: {} of {} units moved ({} more than "
+                    "once), {} moves in all, at most {} for one unit, over "
+                    "{:.1f} min",
+                    cluster.moved,
+                    cluster.units,
+                    cluster.movedTwice,
+                    cluster.moves,
+                    cluster.maxMoves,
+                    minutes);
+    }
+
     void addFluxMigrationMetrics(rapidjson::Document& doc) const
     {
         auto& alloc = doc.GetAllocator();
@@ -1057,10 +1166,15 @@ class ApplicationMetrics
         rapidjson::Value summaryObj(rapidjson::kObjectType);
         faabric::FluxMigrationStats clusterTotal;
         long long clusterProcessed = 0;
+        long long clusterProcessedStateful = 0;
         bool anyWorker = false;
+        // Requests of stateful operators -- those holding units of state --
+        // can only move with their unit; the rest are stateless.
+        auto statefulOps = fluxStatefulOps();
 
         auto summarise = [&alloc](const faabric::FluxMigrationStats& total,
-                                  long long processed) {
+                                  long long processed,
+                                  long long processedStateful) {
             rapidjson::Value obj(rapidjson::kObjectType);
             for (const auto* fields :
                  { &fluxCounterFields(), &fluxExtraCounterFields() }) {
@@ -1079,6 +1193,27 @@ class ApplicationMetrics
               total.fwdtombstone() + total.fwdowner() + total.rerouted());
             obj.AddMember(
               "moved_share", processed > 0 ? moved / processed : 0.0, alloc);
+            // The same per kind: stateful requests move with their unit,
+            // stateless ones on their own.
+            long long processedStateless = processed - processedStateful;
+            obj.AddMember("processed_stateful",
+                          static_cast<int64_t>(processedStateful),
+                          alloc);
+            obj.AddMember("processed_stateless",
+                          static_cast<int64_t>(processedStateless),
+                          alloc);
+            obj.AddMember("stateful_moved_share",
+                          processedStateful > 0
+                            ? static_cast<double>(total.outstatereqs()) /
+                                processedStateful
+                            : 0.0,
+                          alloc);
+            obj.AddMember("stateless_moved_share",
+                          processedStateless > 0
+                            ? static_cast<double>(total.outstateless()) /
+                                processedStateless
+                            : 0.0,
+                          alloc);
             obj.AddMember("extra_forward_share",
                           processed > 0 ? extra / processed : 0.0,
                           alloc);
@@ -1096,12 +1231,17 @@ class ApplicationMetrics
             faabric::FluxMigrationStats previous;
             faabric::FluxMigrationStats total;
             long long processed = 0;
+            long long processedStateful = 0;
             for (int64_t s = startSec; s <= endSec; ++s) {
                 for (const auto& [instanceName, timeSeries] :
                      workerNode.instances) {
                     auto recIt = timeSeries.history.find(s);
                     if (recIt != timeSeries.history.end()) {
                         processed += recIt->second.throughput;
+                        if (statefulOps.contains(
+                              operatorOfQueue(instanceName))) {
+                            processedStateful += recIt->second.throughput;
+                        }
                     }
                 }
 
@@ -1147,7 +1287,7 @@ class ApplicationMetrics
               workerExtraArr,
               alloc);
             summaryObj.AddMember(rapidjson::Value(ip.c_str(), alloc).Move(),
-                                 summarise(total, processed),
+                                 summarise(total, processed, processedStateful),
                                  alloc);
 
             SPDLOG_INFO("Flux migration on {}: {} hand-overs ({} failed), "
@@ -1174,6 +1314,7 @@ class ApplicationMetrics
             addFluxMigration(clusterTotal, total);
             clusterTotal.set_heldunits(0);
             clusterProcessed += processed;
+            clusterProcessedStateful += processedStateful;
         }
 
         if (!anyWorker) {
@@ -1191,7 +1332,9 @@ class ApplicationMetrics
         clusterTotal.set_heldunits(clusterHeld);
         clusterTotal.set_costus(0);
         summaryObj.AddMember(
-          "cluster", summarise(clusterTotal, clusterProcessed), alloc);
+          "cluster",
+          summarise(clusterTotal, clusterProcessed, clusterProcessedStateful),
+          alloc);
 
         doc.AddMember("fluxMigrations: handovers / failed / out_units / "
                       "out_state_reqs / out_stateless / out_state_bytes / "
@@ -1904,6 +2047,7 @@ class ApplicationMetrics
         }
 
         addFluxMigrationMetrics(doc);
+        addFluxUnitChurnMetrics(doc);
         addFluxOverheadMetrics(doc);
         addFluxOccupancyMetrics(doc);
 
@@ -2048,7 +2192,23 @@ class ApplicationMetrics
         // (ms) of the oldest input at the head of one of its queues. An
         // entry every report, empty when nothing waits.
         std::map<time_t, std::map<std::string, double>> queueHeadAgeHistory;
+        // ModeFlux: units of state held there per stateful operator
+        // (user_func), as of its latest report.
+        std::map<std::string, int> heldUnits;
     };
+
+    // ModeFlux: every unit of state (user_func_par#shard) seen to change
+    // owners, from the hand-offs the workers report (ShardMove): its epoch
+    // before the first move seen, and the newest seen. Each move publishes
+    // epoch + 1, so the difference is how often it moved, moves between two
+    // reports included -- but for those before it was first seen, which
+    // count as one. Under opMx; cleared by reset().
+    struct FluxUnitEpochs
+    {
+        int64_t baseEpoch = 0;
+        int64_t lastEpoch = 0;
+    };
+    std::map<std::string, FluxUnitEpochs> fluxUnitEpochs;
 
     // The cumulative counters of FluxOverheadStats, in output order. `nanos`
     // marks CPU times, printed per second in microseconds.
@@ -2352,6 +2512,26 @@ class ApplicationMetrics
             if (statsPtr->has_fluxmigration()) {
                 clusterWorkerMetrics[ip].fluxMigrationHistory[currentTime] =
                   statsPtr->fluxmigration();
+                auto& held = clusterWorkerMetrics[ip].heldUnits;
+                held.clear();
+                for (const auto& [userFunc, units] :
+                     statsPtr->fluxheldunits()) {
+                    held[userFunc] = units;
+                }
+            }
+            // ModeFlux: the units it has handed off, newest epoch winning
+            // (addFluxUnitChurnMetrics).
+            for (const auto& move : statsPtr->shardmoves()) {
+                std::string unitKey =
+                  move.userfuncpar() + "#" + std::to_string(move.shardid());
+                auto [it, inserted] = fluxUnitEpochs.try_emplace(unitKey);
+                if (inserted) {
+                    it->second.baseEpoch = move.epoch() - 1;
+                    it->second.lastEpoch = move.epoch();
+                } else {
+                    it->second.lastEpoch =
+                      std::max(it->second.lastEpoch, move.epoch());
+                }
             }
             // How old the work waiting there is, per operator.
             {
@@ -2898,6 +3078,7 @@ class ApplicationMetrics
         avgRunningReqs = 0.0;
         coeffEstimator = CoeffEstimator{};
         clusterWorkerMetrics.clear();
+        fluxUnitEpochs.clear();
     }
 
   private:

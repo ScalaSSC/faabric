@@ -557,10 +557,13 @@ class Scheduler
     // stateless requests it will set off here: what is queued, and per
     // second what arrived from outside over the last window -- arrivals of
     // an operator's local children left out, their caller's share covering
-    // them -- and, of that, what can only run here, the stateful.
+    // them -- and, of that, what can only run here, the stateful. And of
+    // what is queued, the part queued for stateless operators: what can move
+    // without state.
     struct FluxWorkerWork
     {
         double queuedUs = 0;
+        double statelessQueuedUs = 0;
         double arrivalUsPerSec = 0;
         double pinnedUsPerSec = 0;
     };
@@ -953,44 +956,52 @@ class Scheduler
     std::map<std::string, std::string> fluxMergeAdvice;
 
     /**
-     * ModeFlux: one rebalancing round. Both kinds of move go only to the
-     * workers the planner advised (FluxOffloadPlan), and each target gets its
-     * share of both in a single hand-over.
+     * ModeFlux: one rebalancing round: units of state, to the workers the
+     * planner advised to cover this worker's state excess (FluxOffloadPlan),
+     * one hand-over per target. Stateless requests are not rebalanced: those
+     * queued past the admission window are sent on as routing sends them,
+     * every admission window (spillStatelessFlux).
      *
-     * The worker sheds its excess X = Q + sigma lambda_pinned H - C~ over its
-     * live queues, in executor time with what each request sets off here: Q
-     * what is queued, lambda_pinned the stateful arrivals, which can only run
-     * here. Stateless requests still to arrive are left out: routing sends
-     * them elsewhere when they do.
+     * The worker sheds its state excess X = Q_s + sigma lambda_pinned H - C~
+     * over its live queues, in executor time with what each request sets off
+     * here: Q_s what is queued for its units, lambda_pinned the stateful
+     * arrivals, which can only run here; busy, X >= Q_s. It moves min(X, what
+     * the planner gave its cover targets): what X has grown by since the
+     * planner's view waits for a later round.
      *
-     * It moves min(X, what the planner gave its cover targets): what X has
-     * grown by since the planner's view waits for a later round. First it
-     * chooses what moves, then where.
-     *
-     * What: stateless requests first, as they are cheap to move -- as many
-     * as that takes, even ones that would start here soon, rather than
-     * state; requests start oldest input first, so they are taken from the
-     * back, youngest first. Then units of state, for what stateless requests
-     * could not cover: a unit takes with it its backlog and its arrivals from
-     * now on, (B + l H) s^ over the next round, and fewest state bytes per
-     * unit of that go first -- small state, much work.
-     *
-     * Where: the chosen units first, most work first, then the chosen
-     * stateless requests a queue at a time (small and alike, so unsorted),
-     * each to one of the targets claimed to cover this worker's excess, up to
-     * what the planner gave it -- never to its spares or the rest, which are
-     * for routing -- (StateAwareScheduler::pickAdvisedTargetFlux, with
-     * `cover`), by most of the operator there (what this round ships included),
-     * warm executors for it, most left; a unit only where afterwards neither
-     * side is as loaded, demand over capacity, as this worker is now. What fits
-     * on none stays. An operator's work thus fills one target before it spills
-     * onto the next. Once the round is done, what was given to cover targets
+     * What: units of state -- a unit takes with it its backlog and its
+     * arrivals from now on, (B + l H) s^ over the next round -- fewest state
+     * bytes per unit of that first -- small state, much work -- until X is
+     * covered. Where: most work first, each to one of the targets claimed to
+     * cover this worker's excess, up to what the planner gave it -- never to
+     * its spares or the rest, which are for stateless requests --
+     * (StateAwareScheduler::pickAdvisedTargetFlux, with `cover`), by most of
+     * the operator there (what this round ships included), warm executors for
+     * it, most left; only where afterwards neither side is as loaded, demand
+     * over capacity, as this worker is now. What fits on none stays. An
+     * operator's units thus fill one target before they spill onto the
+     * next. Once the round is done, what was given to cover targets
      * and not moved is released for routing.
      *
      * Merges the planner advised go only in a calm round: no excess, and not
      * busy over the last period.
      */
     void rebalanceFlux();
+
+    /**
+     * ModeFlux: send on the stateless requests queued here past what would
+     * start within the admission window, youngest first, each as routing
+     * would send it afresh: to a spare, then one of the rest, that would
+     * start it within the window and get through it this round -- by the
+     * placement rule -- or, if none would, to the one that would start it
+     * soonest, with room for it over the round, if sooner than here; else
+     * it stays. Run every admission window on the rebalancing thread: a
+     * target takes the backlog as fast as it frees room, not all at once.
+     */
+    void spillStatelessFlux();
+    // Rebalancing thread only (reset() stops it first): how many queued
+    // stateless requests went on since the round began.
+    int64_t fluxSpillRequests = 0;
 
     /**
      * ModeFlux: hand `units` (unit keys, each with the requests waiting for

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -181,17 +182,15 @@ class StateAwareScheduler : public BatchScheduler
     /**
      * ModeFlux: a worker's excess -- what of its demand it cannot get
      * through in time, in executor time; below zero, its room -- from its
-     * demand and capacity over the same horizon and the work queued on it
-     * (queuedchainworkus). What its demand exceeds its capacity by; and if
-     * it was busy over its last period -- its requests waited the admission
-     * window or longer on average before they started -- at least all that
-     * is queued on it: it had no capacity to spare then, and the stateful
-     * requests it was sent were held back by its own queue, so what they
-     * show of its demand falls short of it. So it sheds what keeps requests
-     * waiting, takes nothing, and how much it sheds is reckoned over the
-     * round, as everything planning does. Routing goes by its room without
-     * this (noteFluxRoom): a request it would start within the admission
-     * window may still go there.
+     * demand and capacity over the same horizon and the work queued on it.
+     * What its demand exceeds its capacity by; and if it was busy over its
+     * last period -- its requests waited the admission window or longer on
+     * average before they started -- at least all that is queued on it: it
+     * had no capacity to spare then, and the requests it was sent were held
+     * back by its own queue, so what they show of its demand falls short of
+     * it. Rebalancing reckons a worker's state excess so, from its stateful
+     * work alone (planFluxOffload, rebalanceFlux); its load, from all of
+     * it. Routing goes by its rooms without this (noteFluxRoom).
      */
     static double excessWorkUsFlux(double demandUs,
                                    double capacityUs,
@@ -200,6 +199,19 @@ class StateAwareScheduler : public BatchScheduler
     {
         double excessUs = demandUs - capacityUs;
         return busy ? std::max(excessUs, queuedUs) : excessUs;
+    }
+
+    /**
+     * ModeFlux: how long a worker takes to get through `queuedUs` and
+     * `workUs` more at `spareSlots` -- the slots the stateful work bound to
+     * arrive leaves it: when the work would start. Never, with none spare.
+     */
+    static double fluxClearUs(double queuedUs, double spareSlots, double workUs)
+    {
+        if (spareSlots <= 0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        return std::max(0.0, queuedUs + workUs) / spareSlots;
     }
 
     /**
@@ -362,6 +374,10 @@ class StateAwareScheduler : public BatchScheduler
     {
         double demandUs = 0;
         double capacityUs = 0;
+        // What is queued here, and the slots it gets through it at -- none
+        // if busy (excessWorkUsFlux) -- for when a request would start here.
+        double queuedUs = 0;
+        double spareSlots = 0;
     };
 
     // Workers only: how the scheduler reads its host's work as a whole.
@@ -418,6 +434,24 @@ class StateAwareScheduler : public BatchScheduler
         admit.atUs = nowUs;
         return admit;
     }
+    // When work of `workUs` would start on a worker as last heard, its room
+    // for routing being `roomNowUs`: what is queued there is its spare slots
+    // over tau less that room (fluxClearUs).
+    static double fluxClearUs(const FluxAdmit& admit,
+                              double roomNowUs,
+                              double tauUs,
+                              double workUs)
+    {
+        return fluxClearUs(
+          admit.spareSlots * tauUs - roomNowUs, admit.spareSlots, workUs);
+    }
+
+    // ModeFlux, workers: `ip`'s room for routing as routing would see it
+    // now, grown back since last heard; all zero if never heard of. And
+    // taking `us` of it, for queued stateless requests rebalancing moves
+    // there.
+    FluxAdmit fluxAdmitNow(const std::string& ip);
+    void drawFluxAdmit(const std::string& ip, double us);
 
     // Pheromone (ModePheromone): whether this scheduler runs it.
     bool isPheromone() const { return pheromone.load(); }
@@ -444,7 +478,12 @@ class StateAwareScheduler : public BatchScheduler
      * depends on what is queued when it rebalances, what it sends is called
      * on during the period -- so it gives out room only, and each worker
      * places what it holds by the placement rule for its operator
-     * (pickAdvisedTargetFlux). Only workers with room are targets. First,
+     * (pickAdvisedTargetFlux). Only workers with room are targets. A worker
+     * is congested by its state excess: its stateful work -- what is queued
+     * for its units and what they will be sent over `horizonUs` -- past its
+     * capacity over it, at least what is queued for them if busy
+     * (excessWorkUsFlux). Units cover it; stateless requests, new and queued
+     * alike, go to the spares as routing sends them. First,
      * most short first, every congested worker claims as many targets as
      * cover its excess, most room left first (a rotation on ties), taking
      * that much of their room (all excess scaled down alike when the room

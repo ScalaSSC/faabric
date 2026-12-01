@@ -17,6 +17,7 @@
 #include <optional>
 #include <queue>
 #include <readerwriterqueue/readerwritercircularbuffer.h>
+#include <type_traits>
 #include <vector>
 
 #define DEFAULT_QUEUE_TIMEOUT_MS 5000
@@ -340,13 +341,21 @@ class ThreadSafeQueue
         return m_queue.size();
     }
 
-    // Returns a copy of the front element without removing it.
-    // Returns std::nullopt if the queue is empty.
-    std::optional<T> peek_front() const
+    // Reads the front element without removing it: f is applied to it under
+    // the queue's lock and what it returns is handed back; std::nullopt if
+    // the queue is empty. Nothing of the element is kept past the lock, so
+    // whoever dequeues it may change it freely afterwards. (A copy of the
+    // front used to be handed out instead: with T a shared_ptr, that left
+    // the reader on a message the dequeuer was already swapping out.)
+    template<typename F>
+    auto read_front(F&& f) const
+      -> std::optional<std::invoke_result_t<F&, const T&>>
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_queue.empty()) return std::nullopt;
-        return m_queue.front();
+        if (m_queue.empty()) {
+            return std::nullopt;
+        }
+        return f(m_queue.front());
     }
 
   private:

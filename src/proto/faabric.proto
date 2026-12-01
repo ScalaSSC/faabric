@@ -513,6 +513,10 @@ message WorkerStats{
     // that mean wait (us).
     bool fluxBusy = 26;
     double fluxQueueWaitUs = 27;
+    // ModeFlux, in executor time (us): the part of queuedChainWorkUs queued
+    // for stateless operators. The rest is what is queued for its units of
+    // state, which rebalancing goes by (state excess).
+    double queuedStatelessWorkUs = 28;
 }
 
 // ModeFlux: what one worker's scheduling, rebalancing and stats cost,
@@ -723,9 +727,10 @@ message FluxOffloadPlan
   // excess, and how many after them are its spares.
   int32 coverTargets = 6;
   int32 spareTargets = 7;
-  // Cover target -> how much of this worker's excess (us of executor time)
-  // the planner gave it: what rebalancing moves there, at most. Rebalancing
-  // moves nowhere else: spares and the rest are for routing.
+  // Cover target -> how much of this worker's state excess (us of executor
+  // time) the planner gave it: the work of the units of state rebalancing
+  // moves there, at most. Units move nowhere else: spares and the rest are
+  // for stateless requests, new and queued alike.
   map<string, double> coverUs = 8;
 }
 

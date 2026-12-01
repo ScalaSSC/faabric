@@ -423,6 +423,7 @@ void Scheduler::reset()
         fluxUnitLocks.clear();
     }
     fluxMigrationCostUs = 0;
+    fluxSpillRequests = 0;
     {
         std::lock_guard<std::mutex> lock(fluxMergeMx);
         fluxMergeAdvice.clear();
@@ -1053,9 +1054,13 @@ Scheduler::FluxWorkerWork Scheduler::fluxWorkerWorkOf()
             }
             auto it = loads.find(fluxFuncParStrOf(userFuncPar));
             double slotTimeUs = it != loads.end() ? it->second.slotTimeUs : 0;
-            work.queuedUs +=
-              depth *
-              chainUsOf(userFuncPar, operatorOf(userFuncPar), slotTimeUs);
+            std::string userFunc = operatorOf(userFuncPar);
+            double queuedUs =
+              depth * chainUsOf(userFuncPar, userFunc, slotTimeUs);
+            work.queuedUs += queuedUs;
+            if (!dag->statefulOps.contains(userFunc)) {
+                work.statelessQueuedUs += queuedUs;
+            }
         }
     }
 
@@ -1090,12 +1095,20 @@ Scheduler::fluxLocalWorkOf(double horizonUs)
     // stateful requests bound to arrive over `horizonUs`, scaled by how the
     // input rate has moved. Stateless requests still to arrive are decided
     // as they come, against this.
+    // And when a request would start here: once what is queued is through,
+    // at the slots the stateful work bound to arrive leaves -- none if it
+    // was busy over its last period (excessWorkUsFlux).
     auto workerWork = fluxWorkerWorkOf();
+    double scale = decentralScheduler.fluxInputRateScale();
+    double slots = fluxCapacitySlotsNow();
     faabric::batch_scheduler::StateAwareScheduler::FluxLocalWork work;
-    work.demandUs = workerWork.queuedUs +
-                    decentralScheduler.fluxInputRateScale() *
-                      workerWork.pinnedUsPerSec * horizonUs / 1e6;
-    work.capacityUs = fluxCapacitySlotsNow() * horizonUs;
+    work.demandUs =
+      workerWork.queuedUs + scale * workerWork.pinnedUsPerSec * horizonUs / 1e6;
+    work.capacityUs = slots * horizonUs;
+    work.queuedUs = workerWork.queuedUs;
+    work.spareSlots = fluxBusyLastPeriod.load(std::memory_order_relaxed)
+                        ? 0.0
+                        : slots - scale * workerWork.pinnedUsPerSec / 1e6;
     return work;
 }
 
@@ -1166,6 +1179,7 @@ void Scheduler::fillFluxWorkerStats(faabric::WorkerStats& out)
         out.set_processworkus(processWorkUs);
         auto work = fluxWorkerWorkOf();
         out.set_queuedchainworkus(work.queuedUs);
+        out.set_queuedstatelessworkus(work.statelessQueuedUs);
         // Of what arrives, only what must run here counts in its demand.
         out.set_arrivalchainworkus(work.pinnedUsPerSec);
     }
@@ -3615,6 +3629,13 @@ void Scheduler::fluxRebalanceLoop()
         if (byAdvice) {
             int64_t earliestMs = lastRoundMs + period / 2;
             int64_t latestMs = lastRoundMs + 2 * static_cast<int64_t>(period);
+            // Meanwhile, every admission window, the stateless requests
+            // queued here past it are sent on as routing would send them.
+            int64_t spillEveryMs =
+              std::max<int64_t>(1,
+                                static_cast<int64_t>(
+                                  decentralScheduler.fluxAdmitWaitUs() / 1000));
+            int64_t nextSpillMs = clock.epochMillis() + spillEveryMs;
             while (!stopThreadTimer) {
                 int64_t nowMs = clock.epochMillis();
                 if (nowMs >= latestMs ||
@@ -3622,6 +3643,17 @@ void Scheduler::fluxRebalanceLoop()
                      fluxAdviceArrived.exchange(false,
                                                 std::memory_order_acq_rel))) {
                     break;
+                }
+                if (nowMs >= nextSpillMs) {
+                    try {
+                        spillStatelessFlux();
+                    } catch (const std::exception& e) {
+                        SPDLOG_ERROR("Flux moving stateless requests on {} "
+                                     "failed: {}",
+                                     thisHost,
+                                     e.what());
+                    }
+                    nextSpillMs = clock.epochMillis() + spillEveryMs;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
@@ -3728,12 +3760,17 @@ void Scheduler::rebalanceFlux()
 {
     // A new round: the units it hands off are told of together (FluxRoom).
     fluxRebalanceRound.fetch_add(1, std::memory_order_relaxed);
+    if (fluxSpillRequests > 0) {
+        SPDLOG_INFO("Flux {} moved on {} queued stateless requests over the "
+                    "last round",
+                    thisHost,
+                    fluxSpillRequests);
+        fluxSpillRequests = 0;
+    }
     // The decisions' CPU time, up to the hand-overs.
     int64_t decideStartNs = faabric::util::getCpuTimeNano();
     auto snapshot = decentralScheduler.getClusterSnapshot();
     const auto& stats = snapshot->stats;
-
-    using OrderKey = faabric::util::BatchQueue::OrderKey;
 
     double horizonUs =
       (fluxRebalancePeriod > 0 ? fluxRebalancePeriod : 1000) * 1000.0;
@@ -3766,7 +3803,6 @@ void Scheduler::rebalanceFlux()
             coverTotalUs += us;
         }
     }
-    bool advisedRoom = coverTotalUs > 0;
     auto valueIn = [](const std::map<std::string, double>& map,
                       const std::string& ip) {
         auto it = map.find(ip);
@@ -3784,16 +3820,6 @@ void Scheduler::rebalanceFlux()
         quota[ip] = std::max(0.0, valueIn(quota, ip) - us);
         coverLeft[ip] = std::max(0.0, valueIn(coverLeft, ip) - us);
     };
-
-    std::vector<std::pair<std::string, faabric::util::BatchQueue*>> queues;
-    {
-        // Queues are only ever erased by reset(), which stops this thread
-        // first, so the pointers outlive the lock.
-        faabric::util::SharedLock lock(waitingQueuesMx);
-        for (const auto& [userFuncPar, queue] : waitingQueues) {
-            queues.emplace_back(userFuncPar, queue.get());
-        }
-    }
 
     auto slotTimeOf = [&](const std::string& userFuncPar) {
         auto it = loads.find(fluxFuncParStrOf(userFuncPar));
@@ -3874,112 +3900,45 @@ void Scheduler::rebalanceFlux()
 
     // ---- What this worker cannot get through in time ----
     //
-    //   U = queued work + stateful work bound to arrive,   X = U - C~
+    //   X = queued stateful work + stateful work bound to arrive - C~
     //
     // in executor time over the round, each request with the stateless
-    // requests it sets off here. Stateless requests still to arrive are left
-    // out: routing sends them elsewhere. Busy over its last period -- its
+    // requests it sets off here: its state excess, what of the work only it
+    // can run it cannot get through. Busy over its last period -- its
     // requests waited the admission window or longer on average -- X is at
-    // least all that is queued here (excessWorkUsFlux): the stateful
-    // requests it was sent were held back by its own queue, so U falls short
-    // of what it has to get through, and it sheds even when it would get
-    // through U before the round is out. The planner reckons the same of it
-    // from its stats (planFluxOffload), and covers it.
+    // least all that is queued for its units (excessWorkUsFlux): the
+    // stateful requests it was sent were held back by its own queue, so
+    // what they show falls short of what it has to get through. The planner
+    // reckons the same of it from its stats (planFluxOffload), and covers
+    // it. Units of state alone move for it; stateless requests, queued or
+    // new, are sent on as routing sends them (spillStatelessFlux).
     auto workerWork = fluxWorkerWorkOf();
     bool busy = fluxBusyLastPeriod.load(std::memory_order_relaxed);
+    double pinnedUs = inputRateScale * workerWork.pinnedUsPerSec * horizonSec;
+    double statefulQueuedUs =
+      workerWork.queuedUs -
+      std::min(workerWork.queuedUs, workerWork.statelessQueuedUs);
+    double stateExcessUs = StateAwareScheduler::excessWorkUsFlux(
+      statefulQueuedUs + pinnedUs, capacityUs, statefulQueuedUs, busy);
+    // All it has to get through over the round, past its capacity: how
+    // loaded it is, for the units' moves, and whether it is calm, for
+    // merges.
     double excessUs = StateAwareScheduler::excessWorkUsFlux(
-      workerWork.queuedUs +
-        inputRateScale * workerWork.pinnedUsPerSec * horizonSec,
-      capacityUs,
-      workerWork.queuedUs,
-      busy);
-    // What this round moves: the excess, as far as the planner provided for.
-    double goalUs = std::min(std::max(0.0, excessUs), coverTotalUs);
+      workerWork.queuedUs + pinnedUs, capacityUs, workerWork.queuedUs, busy);
+    // What this round moves: the state excess, as far as the planner
+    // provided for.
+    double goalUs = std::min(std::max(0.0, stateExcessUs), coverTotalUs);
     int budgetRequests = fluxMigrateRequests;
 
-    // ---- What moves, then where ----
+    // ---- Units of state, for the state excess ----
     //
-    // First what moves, as much as the goal: stateless requests first, then
-    // units of state for the rest. Then where: every request and unit in
-    // turn, most work first -- the big ones while the cover targets' shares
-    // are whole -- to the cover target the placement rule picks among those
-    // with that much left of what they were given (pickTarget), a unit only
-    // where the move leaves neither side as loaded as this worker is now.
-    // What fits on none stays, for a later round.
-
-    // -- Stateless requests: they are cheap to move --
-    //
-    // Whatever stateless requests can cover of the goal, they do, rather
-    // than state: even one that would start here soon is cheaper to move
-    // than a unit. Requests start here oldest input first, so they are taken
-    // from the back -- youngest input first over all stateless queues, those
-    // that would start here last -- until the goal is met or the queues run
-    // out. Only the queues' tails are read: per queue as many keys as could
-    // meet the goal on their own.
-    double statelessGoalUs = goalUs;
-    struct StatelessTail
-    {
-        std::string userFuncPar;
-        std::string userFunc;
-        double requestUs;
-        std::vector<OrderKey> keys;
-        size_t next = 0;
-    };
-    std::vector<StatelessTail> tails;
-    if (statelessGoalUs > 0 && advisedRoom) {
-        for (const auto& [userFuncPar, queue] : queues) {
-            if (!isStateless(userFuncPar)) {
-                continue;
-            }
-            int depth = queue->getMessagesCount();
-            double slotTimeUs = slotTimeOf(userFuncPar);
-            if (depth == 0 || slotTimeUs <= 0) {
-                continue;
-            }
-            std::string userFunc = operatorOf(userFuncPar);
-            double requestUs = slotTimeUs + snapshot->downstreamOf(userFunc);
-            int most = std::min(
-              { depth,
-                budgetRequests,
-                static_cast<int>(std::ceil(statelessGoalUs / requestUs)) });
-            auto keys = queue->tailKeys(most);
-            if (!keys.empty()) {
-                tails.push_back(
-                  { userFuncPar, userFunc, requestUs, std::move(keys), 0 });
-            }
-        }
-    }
-    auto startsLater = [&tails](size_t a, size_t b) {
-        return tails[a].keys[tails[a].next] < tails[b].keys[tails[b].next];
-    };
-    std::priority_queue<size_t, std::vector<size_t>, decltype(startsLater)>
-      youngest(startsLater);
-    for (size_t i = 0; i < tails.size(); i++) {
-        youngest.push(i);
-    }
-    // Chosen: `next` requests off the back of each tail's queue.
-    double statelessWorkUs = 0;
-    while (!youngest.empty() && statelessWorkUs < statelessGoalUs &&
-           budgetRequests > 0) {
-        size_t i = youngest.top();
-        youngest.pop();
-        auto& tail = tails[i];
-        statelessWorkUs += tail.requestUs;
-        budgetRequests--;
-        if (++tail.next < tail.keys.size()) {
-            youngest.push(i);
-        }
-    }
-
-    // -- Then units of state, for what stateless requests did not cover --
-    //
-    // The rest of the goal is state: what is queued for it and bound to
-    // arrive, which only its owner can run. Moving a unit takes that with it:
+    // What is queued for a unit and bound to arrive, which only its owner
+    // can run. Moving a unit takes that with it:
     // over the next round, w = (B + l H) s^ of executor time, B its backlog,
     // l its arrivals, s^ the executor time one takes with what it sets off
     // here. Fewest state bytes per unit of w go first -- small state, much
     // work -- all units of a hand-over being frozen for as long as their
-    // bytes take to ship -- until the rest is covered.
+    // bytes take to ship -- until the goal is covered.
     struct UnitCandidate
     {
         std::string unitKey;
@@ -3991,14 +3950,15 @@ void Scheduler::rebalanceFlux()
         int backlog;
     };
     std::vector<UnitCandidate> chosenUnits;
-    double needUs = goalUs - statelessWorkUs;
+    double needUs = goalUs;
 
-    if (excessUs > goalUs) {
-        SPDLOG_DEBUG("Flux {} keeps {:.0f}us of its {:.0f}us excess for a "
-                     "later round: its cover targets were given {:.0f}us",
+    if (stateExcessUs > goalUs) {
+        SPDLOG_DEBUG("Flux {} keeps {:.0f}us of its {:.0f}us state excess "
+                     "for a later round: its cover targets were given "
+                     "{:.0f}us",
                      thisHost,
-                     excessUs - goalUs,
-                     excessUs,
+                     stateExcessUs - goalUs,
+                     stateExcessUs,
                      coverTotalUs);
     }
     if (needUs > 0 && decentralScheduler.fluxStatePinned()) {
@@ -4127,11 +4087,9 @@ void Scheduler::rebalanceFlux()
         }
     }
 
-    // -- Where each goes: units first, most work first, then requests --
+    // -- Where each unit goes: most work first --
     //
-    // Units first, the biggest while the cover targets' shares are whole;
-    // then the stateless requests, a queue at a time as their queues were
-    // read: they are small and much alike, so no order among them pays.
+    // The biggest while the cover targets' shares are whole.
     //
     // Load here now, and on `ip` once it has taken `extraUs` more on top of
     // what it reported and what this round already sends it: what a worker
@@ -4191,59 +4149,16 @@ void Scheduler::rebalanceFlux()
         unitsPicked++;
     }
 
-    auto anyTarget = [](const std::string&) { return true; };
-    int requestsPicked = 0;
-    int requestsStay = 0;
-    for (const auto& tail : tails) {
-        // A queue's chosen requests, all alike.
-        int left = static_cast<int>(tail.next);
-        while (left > 0) {
-            int tier = -1;
-            std::string target =
-              pickTarget(tail.userFunc, tail.requestUs, tier, anyTarget);
-            if (target.empty()) {
-                // None fits on any cover target: they are all alike.
-                break;
-            }
-            // By the placement rule, the target picked stays the pick for as
-            // long as it has room: each request sent there only adds to its
-            // lead. So as many go at once as it has room for. By room alone
-            // (affinity ablated), each takes from its lead, so it is one at
-            // a time.
-            int count = 1;
-            if (affinity) {
-                count = std::clamp(static_cast<int>(std::floor(
-                                     roomOf(target, tier) / tail.requestUs)),
-                                   1,
-                                   left);
-            }
-            auto& shipment = shipments[target];
-            shipment.stateless[tail.userFuncPar] += count;
-            shipment.workUs += count * tail.requestUs;
-            shipment.operators.insert(tail.userFunc);
-            shippedRequests[target][tail.userFunc] += count;
-            take(target, tier, count * tail.requestUs);
-            movedUs += count * tail.requestUs;
-            requestsPicked += count;
-            left -= count;
-        }
-        requestsStay += left;
-    }
-
-    if (unitsPicked > 0 || requestsPicked > 0 || unitsStay > 0 ||
-        requestsStay > 0) {
-        SPDLOG_INFO("Flux {} moves {} units of state and {} stateless "
-                    "requests ({:.0f}us of work) of {:.0f}us to move, load "
-                    "here {:.2f}; {} units and {} requests fit no cover "
-                    "target and stay",
+    if (unitsPicked > 0 || unitsStay > 0) {
+        SPDLOG_INFO("Flux {} moves {} units of state ({:.0f}us of work) of "
+                    "{:.0f}us of state excess to move, load here {:.2f}; {} "
+                    "units fit no cover target and stay",
                     thisHost,
                     unitsPicked,
-                    requestsPicked,
                     movedUs,
                     goalUs,
                     loadNow,
-                    unitsStay,
-                    requestsStay);
+                    unitsStay);
     }
 
     // ---- Merges the planner advised: only in a calm round ----
@@ -4400,6 +4315,246 @@ void Scheduler::rebalanceFlux()
     // What was given for the backlog and not moved is room like any other
     // for the rest of the period.
     decentralScheduler.releaseFluxCover();
+
+    // The stateless requests set aside: the first of them now.
+    spillStatelessFlux();
+}
+
+void Scheduler::spillStatelessFlux()
+{
+    // Ablated rebalancing moves nothing.
+    if (scheduleMode != faabric::batch_scheduler::ModeFlux ||
+        decentralScheduler.isPheromone() ||
+        decentralScheduler.fluxDisabled(
+          StateAwareScheduler::kFluxDisableRebalance)) {
+        return;
+    }
+    // Where routing sends: its spares, then the rest -- never its cover
+    // targets, which take its units. Their room over the round as last
+    // known, less what was given to cover this worker's state excess and
+    // not taken yet.
+    auto advice = decentralScheduler.getFluxAdvice();
+    size_t coverEnd =
+      std::min(advice.preference.size(),
+               static_cast<size_t>(std::max(0, advice.coverTargets)));
+    std::vector<std::string> targets;
+    for (size_t i = coverEnd; i < advice.preference.size(); i++) {
+        if (advice.preference[i] != thisHost) {
+            targets.push_back(advice.preference[i]);
+        }
+    }
+    if (targets.empty()) {
+        return;
+    }
+    std::map<std::string, double> roundRoomUs;
+    for (const auto& ip : targets) {
+        auto roomIt = advice.roomUs.find(ip);
+        auto coverIt = advice.coverUs.find(ip);
+        roundRoomUs[ip] =
+          (roomIt == advice.roomUs.end() ? 0.0 : roomIt->second) -
+          (coverIt == advice.coverUs.end() ? 0.0 : coverIt->second);
+    }
+    using OrderKey = faabric::util::BatchQueue::OrderKey;
+
+    // What is queued here past what would start within the admission window
+    // delta: past what the spare slots -- those the stateful work bound to
+    // arrive leaves -- get through in delta, none if busy. Only that is
+    // worth moving.
+    auto workerWork = fluxWorkerWorkOf();
+    double tauUs = decentralScheduler.fluxAdmitWaitUs();
+    double scale = decentralScheduler.fluxInputRateScale();
+    bool busy = fluxBusyLastPeriod.load(std::memory_order_relaxed);
+    double spareSlots =
+      busy ? 0.0
+           : fluxCapacitySlotsNow() - scale * workerWork.pinnedUsPerSec / 1e6;
+    double queuedUs = workerWork.queuedUs;
+    double goalUs = std::min(workerWork.statelessQueuedUs,
+                             queuedUs - std::max(0.0, spareSlots) * tauUs);
+    if (goalUs <= 0) {
+        return;
+    }
+
+    auto snapshot = decentralScheduler.getClusterSnapshot();
+    auto loads = snapshotFluxParidxLoads();
+    auto slotTimeOf = [&](const std::string& userFuncPar) {
+        auto it = loads.find(fluxFuncParStrOf(userFuncPar));
+        if (it != loads.end() && it->second.slotTimeUs > 0) {
+            return it->second.slotTimeUs;
+        }
+        return snapshot->slotTimeOf(userFuncPar);
+    };
+
+    // The stateless queues' tails: requests start here oldest input first,
+    // so the youngest over all of them go first -- those that would start
+    // here last. Per queue as many keys as could meet the goal on their own.
+    struct StatelessTail
+    {
+        std::string userFuncPar;
+        std::string userFunc;
+        double requestUs;
+        std::vector<OrderKey> keys;
+        size_t next = 0;
+    };
+    std::vector<StatelessTail> tails;
+    {
+        // Queues are only ever erased by reset(), which stops this thread
+        // first, so the pointers outlive the lock.
+        faabric::util::SharedLock lock(waitingQueuesMx);
+        for (const auto& [userFuncPar, queue] : waitingQueues) {
+            auto [user, func, parStr] =
+              faabric::util::splitUserFuncPar(userFuncPar);
+            std::string userFunc = user + "_" + func;
+            auto node = decentralScheduler.lookupNode(userFunc);
+            if (node != nullptr &&
+                node->type != faabric::batch_scheduler::NodeType::STATELESS) {
+                continue;
+            }
+            int depth = queue->getMessagesCount();
+            double slotTimeUs = slotTimeOf(userFuncPar);
+            if (depth == 0 || slotTimeUs <= 0) {
+                continue;
+            }
+            double requestUs = slotTimeUs + snapshot->downstreamOf(userFunc);
+            int most =
+              std::min({ depth,
+                         fluxMigrateRequests,
+                         static_cast<int>(std::ceil(goalUs / requestUs)) });
+            auto keys = queue->tailKeys(most);
+            if (!keys.empty()) {
+                tails.push_back(
+                  { userFuncPar, userFunc, requestUs, std::move(keys), 0 });
+            }
+        }
+    }
+    auto startsLater = [&tails](size_t a, size_t b) {
+        return tails[a].keys[tails[a].next] < tails[b].keys[tails[b].next];
+    };
+    std::priority_queue<size_t, std::vector<size_t>, decltype(startsLater)>
+      youngest(startsLater);
+    for (size_t i = 0; i < tails.size(); i++) {
+        youngest.push(i);
+    }
+
+    // Where each goes, as routing would send it afresh: to a spare, then
+    // one of the rest, that would start it within delta and get through it
+    // this round, by the placement rule for its operator -- most of it
+    // there, warm executors, most room -- and if none would, to the one
+    // that would start it soonest (fluxClearUs), with room for it over the
+    // round, if sooner than here. A request that goes nowhere stays, and so
+    // do the rest of its queue, all alike.
+    std::map<std::string, StateAwareScheduler::FluxAdmit> admits;
+    for (const auto& ip : targets) {
+        admits[ip] = decentralScheduler.fluxAdmitNow(ip);
+    }
+    auto leftOf = [&roundRoomUs](const std::string& ip) {
+        auto it = roundRoomUs.find(ip);
+        return it == roundRoomUs.end() ? 0.0 : it->second;
+    };
+    bool affinity = !decentralScheduler.fluxDisabled(
+      StateAwareScheduler::kFluxDisableAffinity);
+    std::map<std::string, std::map<std::string, int>> sendCounts;
+    std::map<std::string, std::map<std::string, int>> sentOps;
+    std::map<std::string, double> sendUs;
+    while (!youngest.empty() && goalUs > 0) {
+        size_t i = youngest.top();
+        youngest.pop();
+        auto& tail = tails[i];
+        double workUs = tail.requestUs;
+        auto roomOf = [&](const std::string& ip, int tier) {
+            (void)tier;
+            return std::min(leftOf(ip), admits[ip].roomUs);
+        };
+        auto presenceOf = [&](const std::string& ip) {
+            int presence = snapshot->presenceOf(ip, tail.userFunc);
+            auto targetIt = sentOps.find(ip);
+            if (targetIt != sentOps.end()) {
+                auto it = targetIt->second.find(tail.userFunc);
+                if (it != targetIt->second.end()) {
+                    presence += it->second;
+                }
+            }
+            return presence;
+        };
+        auto warmOf = [&](const std::string& ip) {
+            return snapshot->runs(ip, tail.userFunc);
+        };
+        std::string target =
+          StateAwareScheduler::pickAdvisedTargetFlux(advice.preference,
+                                                     advice.coverTargets,
+                                                     advice.spareTargets,
+                                                     /*cover=*/false,
+                                                     workUs,
+                                                     affinity,
+                                                     roomOf,
+                                                     presenceOf,
+                                                     warmOf);
+        if (target.empty()) {
+            // Here it would start once all queued here is through.
+            double soonestUs =
+              StateAwareScheduler::fluxClearUs(queuedUs, spareSlots, 0);
+            for (const auto& ip : targets) {
+                if (leftOf(ip) < workUs) {
+                    continue;
+                }
+                const auto& admit = admits[ip];
+                double clearUs = StateAwareScheduler::fluxClearUs(
+                  admit, admit.roomUs, tauUs, workUs);
+                if (clearUs < soonestUs) {
+                    soonestUs = clearUs;
+                    target = ip;
+                }
+            }
+        }
+        if (target.empty()) {
+            continue;
+        }
+        sendCounts[target][tail.userFuncPar]++;
+        sentOps[target][tail.userFunc]++;
+        sendUs[target] += workUs;
+        roundRoomUs[target] -= workUs;
+        admits[target].roomUs -= workUs;
+        queuedUs -= workUs;
+        goalUs -= workUs;
+        if (++tail.next < tail.keys.size()) {
+            youngest.push(i);
+        }
+    }
+
+    // One hand-over per target, stateless requests only: off the back of
+    // their queues, as many as chosen.
+    for (const auto& [target, counts] : sendCounts) {
+        std::vector<std::pair<std::string, int>> stateless(counts.begin(),
+                                                           counts.end());
+        int planned = 0;
+        for (const auto& [userFuncPar, n] : stateless) {
+            planned += n;
+        }
+        int64_t startUs = faabric::util::getGlobalClock().epochMicros();
+        auto handover = migrateToWorkerFlux(target, {}, stateless);
+        double plannedUs = sendUs[target];
+        double movedUs = planned > 0 ? plannedUs * handover.statelessRequests /
+                                         static_cast<double>(planned)
+                                     : 0.0;
+        if (handover.statelessRequests == 0) {
+            continue;
+        }
+        if (handover.hasRoom) {
+            decentralScheduler.noteFluxRoom(target, handover.room);
+        } else {
+            decentralScheduler.drawFluxRoom(target, movedUs);
+            decentralScheduler.drawFluxAdmit(target, movedUs);
+        }
+        fluxCounters.migrateUs.fetch_add(
+          faabric::util::getGlobalClock().epochMicros() - startUs,
+          std::memory_order_relaxed);
+        fluxSpillRequests += handover.statelessRequests;
+        SPDLOG_DEBUG("Flux {} hands {} queued stateless requests ({:.0f}us "
+                     "of work) to {}",
+                     thisHost,
+                     handover.statelessRequests,
+                     movedUs,
+                     target);
+    }
 }
 
 Scheduler::FluxHandover Scheduler::migrateToWorkerFlux(

@@ -169,6 +169,8 @@ class Planner
     // Next Message::inputSeq to hand out. Input batches take a contiguous
     // block each, so a batch's messages keep their order.
     std::atomic<int64_t> nextInputSeq{ 1 };
+    // Messages scheduleMessages dropped for appId != chainedId, this run.
+    std::atomic<int64_t> droppedMismatchedMsgs{ 0 };
 
     // Bumped by every flush. The runtime-stats thread keeps the stats of the
     // previous round to hand back to the workers with the next one; when this

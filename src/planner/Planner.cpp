@@ -232,6 +232,7 @@ void Planner::flushSchedulingState()
     state.scheduledMsgsMap.clear();
     runtimeStats.reset();
     nextInputSeq = 1;
+    droppedMismatchedMsgs = 0;
     flushGeneration++;
 }
 
@@ -573,6 +574,38 @@ bool Planner::enqueueBatchRequest(
 
     int64_t enqueueTimeMicros = faabric::util::getGlobalClock().epochMicros();
     int64_t firstSeq = nextInputSeq.fetch_add(msgCount);
+    // scheduleMessages drops an input whose appId and chainedId differ. Said
+    // here too, as it arrives, so the two logs tell whether it came in like
+    // that or was changed while it waited. Logged only: it is dropped there.
+    int mismatched = 0;
+    for (int i = 0; i < msgCount; i++) {
+        const auto& m = req->messages(i);
+        if (m.appid() != m.chainedid()) {
+            if (mismatched == 0) {
+                SPDLOG_ERROR("Planner input arrived with appId {} ({:#x}) != "
+                             "chainedId {} ({:#x}): message {} of {} in batch "
+                             "appId {}, id {}, {}/{}",
+                             m.appid(),
+                             static_cast<uint32_t>(m.appid()),
+                             m.chainedid(),
+                             static_cast<uint32_t>(m.chainedid()),
+                             i,
+                             msgCount,
+                             req->appid(),
+                             m.id(),
+                             m.user(),
+                             m.function());
+            }
+            mismatched++;
+        }
+    }
+    if (mismatched > 1) {
+        SPDLOG_ERROR("Planner input batch appId {} had {} of {} messages with "
+                     "appId != chainedId",
+                     req->appid(),
+                     mismatched,
+                     msgCount);
+    }
     // Moved out, not copied: the caller only reads the app id back.
     for (int i = 0; i < msgCount; i++) {
         auto msgPtr = std::make_shared<faabric::Message>();
@@ -657,10 +690,32 @@ void Planner::scheduleMessages(std::shared_ptr<BatchExecuteRequest> req,
         // Record the chained call count
         int appid = message->appid();
         int chainedid = message->chainedid();
-        // Now we asssume AppId is equal to ChainedId
+        // Now we asssume AppId is equal to ChainedId. One that breaks it is
+        // dropped -- before it is counted in flight, so nothing waits for it
+        // -- rather than taking the planner and the whole run down with it.
         if (chainedid != appid) {
-            SPDLOG_ERROR("ChainedId is not equal to AppId");
-            throw std::runtime_error("ChainedId is not equal to AppId");
+            int64_t dropped =
+              droppedMismatchedMsgs.fetch_add(1, std::memory_order_relaxed) + 1;
+            SPDLOG_ERROR(
+              "Dropping {} message with appId {} ({:#x}) != chainedId {} "
+              "({:#x}): id {}, inputSeq {}, inputArrivalTime {}, {}/{}, "
+              "message {} of {}, waiting queue {}, {} dropped so far",
+              isChained ? "chained" : "input",
+              appid,
+              static_cast<uint32_t>(appid),
+              chainedid,
+              static_cast<uint32_t>(chainedid),
+              message->id(),
+              message->inputseq(),
+              message->inputarrivaltime(),
+              message->user(),
+              message->function(),
+              i,
+              req->messages_size(),
+              waitingMessageQueue.size(),
+              dropped);
+            req->mutable_messages()->DeleteSubrange(i, 1);
+            continue;
         }
         {
             faabric::util::FullLock reqStatusLock(state.reqStatusMx);
@@ -679,6 +734,9 @@ void Planner::scheduleMessages(std::shared_ptr<BatchExecuteRequest> req,
         }
 
         i++; // Only increment i if a message was not removed
+    }
+    if (req->messages_size() == 0) {
+        return;
     }
 
     // Second loop: move the messages out of the request, which nothing reads
@@ -2283,17 +2341,21 @@ void Planner::updateRuntimeStats()
         if (state.applicationMetrics) {
             int qSize = (int)waitingMessageQueue.size();
             int64_t qAgeMicros = 0;
-            auto frontMsg = waitingMessageQueue.peek_front();
-            if (frontMsg) {
-                const auto& metrics = (*frontMsg)->metricrecorder();
-                auto it = metrics.find(PLANNER_ENQUEUE_TIME_KEY);
-                if (it != metrics.end() && it->second > 0) {
-                    int64_t nowMicros =
-                      faabric::util::getGlobalClock().epochMicros();
-                    qAgeMicros = nowMicros - it->second;
-                    if (qAgeMicros < 0)
-                        qAgeMicros = 0;
-                }
+            // Read under the queue's lock: once dequeued, the message is
+            // swapped out by the dispatcher.
+            int64_t enqueuedAt =
+              waitingMessageQueue
+                .read_front(
+                  [](const std::shared_ptr<faabric::Message>& msg) -> int64_t {
+                      const auto& metrics = msg->metricrecorder();
+                      auto it = metrics.find(PLANNER_ENQUEUE_TIME_KEY);
+                      return it != metrics.end() ? it->second : 0;
+                  })
+                .value_or(0);
+            if (enqueuedAt > 0) {
+                int64_t nowMicros =
+                  faabric::util::getGlobalClock().epochMicros();
+                qAgeMicros = std::max<int64_t>(0, nowMicros - enqueuedAt);
             }
             state.applicationMetrics->recordQueueSnapshot(qSize, qAgeMicros);
         }
