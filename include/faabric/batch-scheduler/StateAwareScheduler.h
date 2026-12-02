@@ -532,6 +532,8 @@ class StateAwareScheduler : public BatchScheduler
      *  - it is not busy this round and does not offload state excess this
      *    round (it has no cover targets);
      *  - it takes part in no other merge this round.
+     * An operator advised to merge is advised again only kFluxMergeSpacingSec
+     * later, on holdings taken after that merge was carried out.
      * Operators go least spread first. Nothing with flux_merge off. Call
      * after setClusterWorkerStats, with the round's plans.
      */
@@ -1583,8 +1585,19 @@ class StateAwareScheduler : public BatchScheduler
     // ModeFlux: a unit back on a worker within this long of leaving it is
     // counted as a remigration (a ping-pong). Logged only.
     static constexpr int kFluxRemigrationWindowSec = 10;
+    // ModeFlux, planner only: two merges of one operator are advised at least
+    // this far apart, so that the next is planned on stats taken after the
+    // last was carried out. Advice is a round old when a worker acts on it,
+    // and the worker then hands over every unit of the operator it holds,
+    // those that reached it since included: planned on stale holdings, two
+    // small holders would swap theirs back and forth.
+    static constexpr int kFluxMergeSpacingSec = 5;
     std::mutex fluxHistoryMx;
     std::deque<std::shared_ptr<const FluxClusterSnapshot>> fluxHistory;
+    // The rounds' lengths summed since the last flush -- the planner's stats
+    // clock -- and when on it each operator was last advised to merge.
+    double fluxStatsClockUs = 0;
+    std::map<std::string, double> fluxMergeAdvisedAtUs;
 
     // Estimated CPU cost of one chained call, expressed in units of processed
     // tuples (avg per-call cost / t_e), derived from the cluster-average

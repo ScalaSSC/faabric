@@ -80,6 +80,10 @@ class ApplicationMetrics
         // Per operator: its requests in this input, their execution time and
         // the CPU time of it (fluxOccupancySummary, once warmed up).
         std::map<std::string, FluxExecSums> inputExec;
+        // Each request's operator instance and forward count, for the
+        // instances' counts once warmed up.
+        std::vector<std::pair<InstanceMetrics*, int>> recorded;
+        recorded.reserve(msgMap.size());
         for (auto& [msgId, msg] : msgMap) {
             if (msg->forwardcount() > 0) {
                 anyForwarded = true;
@@ -106,6 +110,8 @@ class ApplicationMetrics
                   std::make_unique<InstanceMetrics>(instanceName, period);
             }
             instances[instanceName]->record(msg);
+            recorded.emplace_back(instances[instanceName].get(),
+                                  msg->forwardcount());
 
             // Update the edge weight map based on chained messages.
             for (int32_t chainedMsgId : msg->chainedmsgids()) {
@@ -205,6 +211,9 @@ class ApplicationMetrics
                     total.cpuUs += exec.cpuUs;
                     total.handoffs += exec.handoffs;
                     total.handoffUs += exec.handoffUs;
+                }
+                for (const auto& [instance, forwards] : recorded) {
+                    instance->recordStable(forwards);
                 }
             }
         }

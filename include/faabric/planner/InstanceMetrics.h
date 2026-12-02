@@ -127,6 +127,16 @@ class InstanceMetrics
         forwardCountHist[std::min(forwards, 3)]++;
     }
 
+    // A request recorded above whose input reached the planner once the run
+    // had warmed up (ApplicationMetrics' stableWarmupSec), with how many
+    // times it went on to another worker.
+    void recordStable(int forwards)
+    {
+        faabric::util::FullLock lock(instMx);
+        countStable++;
+        forwardCountHistStable[std::min(std::max(0, forwards), 3)]++;
+    }
+
     std::string getMetrics() const
     {
         SPDLOG_INFO("Getting metrics for instance {}", instanceName);
@@ -172,16 +182,23 @@ class InstanceMetrics
           count > 0 ? static_cast<double>(totalForwards) / count : 0.0;
         doc.AddMember("avgForwardCount", avgForwardCount, alloc);
         doc.AddMember("maxForwardCount", maxForwardCount, alloc);
-        rapidjson::Value forwardHistObj(rapidjson::kObjectType);
-        for (int forwards = 0; forwards <= 3; forwards++) {
-            std::string key =
-              forwards < 3 ? std::to_string(forwards) : std::string("3+");
-            auto it = forwardCountHist.find(forwards);
-            long n = it == forwardCountHist.end() ? 0 : it->second;
-            forwardHistObj.AddMember(
-              rapidjson::Value(key.c_str(), alloc).Move(), n, alloc);
-        }
-        doc.AddMember("forwardCountHist", forwardHistObj, alloc);
+        auto forwardHist = [&alloc](const std::map<int, long>& hist) {
+            rapidjson::Value obj(rapidjson::kObjectType);
+            for (int forwards = 0; forwards <= 3; forwards++) {
+                std::string key =
+                  forwards < 3 ? std::to_string(forwards) : std::string("3+");
+                auto it = hist.find(forwards);
+                long n = it == hist.end() ? 0 : it->second;
+                obj.AddMember(
+                  rapidjson::Value(key.c_str(), alloc).Move(), n, alloc);
+            }
+            return obj;
+        };
+        doc.AddMember("forwardCountHist", forwardHist(forwardCountHist), alloc);
+        // The same for the requests of inputs that arrived once warmed up.
+        doc.AddMember("countStable", countStable, alloc);
+        doc.AddMember(
+          "forwardCountHistStable", forwardHist(forwardCountHistStable), alloc);
 
         rapidjson::StringBuffer buffer;
         rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
@@ -214,6 +231,8 @@ class InstanceMetrics
         totalForwards = 0;
         maxForwardCount = 0;
         forwardCountHist.clear();
+        countStable = 0;
+        forwardCountHistStable.clear();
     }
 
   private:
@@ -240,6 +259,9 @@ class InstanceMetrics
     int maxForwardCount = 0;
     // Forward count (capped at 3, meaning "3 or more") : requests.
     std::map<int, long> forwardCountHist;
+    // See recordStable.
+    long countStable = 0;
+    std::map<int, long> forwardCountHistStable;
 };
 
 }

@@ -995,8 +995,12 @@ class Scheduler
      * start it within the window and get through it this round -- by the
      * placement rule -- or, if none would, to the one that would start it
      * soonest, with room for it over the round, if sooner than here; else
-     * it stays. Run every admission window on the rebalancing thread: a
-     * target takes the backlog as fast as it frees room, not all at once.
+     * it stays. A request moved once (forwardCount > 0: for a stateless
+     * request only hand-overs count) is moved no more: it was sent where it
+     * would start soonest, and moving it again only adds a hand-over, where
+     * the next youngest has not been moved yet. Run every admission window
+     * on the rebalancing thread: a target takes the backlog as fast as it
+     * frees room, not all at once.
      */
     void spillStatelessFlux();
     // Rebalancing thread only (reset() stops it first): how many queued

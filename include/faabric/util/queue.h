@@ -537,28 +537,42 @@ class BatchQueue : public BatchQueueBase
     }
 
     // The keys of up to `count` messages off the back: the last to leave
-    // first.
-    std::vector<OrderKey> tailKeys(int count)
+    // first. Those `skip` holds for are passed over.
+    std::vector<OrderKey> tailKeys(
+      int count,
+      const std::function<bool(const faabric::Message&)>& skip = nullptr)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<OrderKey> keys;
         for (auto it = batchQueue.rbegin();
              it != batchQueue.rend() && static_cast<int>(keys.size()) < count;
              ++it) {
+            if (skip && skip(*it->second)) {
+                continue;
+            }
             keys.push_back(it->first);
         }
         return keys;
     }
 
-    // Up to `count` messages off the back, the last to leave first.
-    virtual std::vector<std::unique_ptr<faabric::Message>> takeLast(int count)
+    // Up to `count` messages off the back, the last to leave first. Those
+    // `skip` holds for are passed over and keep their place.
+    virtual std::vector<std::unique_ptr<faabric::Message>> takeLast(
+      int count,
+      const std::function<bool(const faabric::Message&)>& skip = nullptr)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<std::unique_ptr<faabric::Message>> taken;
-        while (!batchQueue.empty() && static_cast<int>(taken.size()) < count) {
-            auto it = std::prev(batchQueue.end());
+        auto it = batchQueue.end();
+        while (it != batchQueue.begin() &&
+               static_cast<int>(taken.size()) < count) {
+            --it;
+            if (skip && skip(*it->second)) {
+                continue;
+            }
             taken.push_back(std::move(it->second));
-            batchQueue.erase(it);
+            // The one after it, so that stepping back reaches the one before.
+            it = batchQueue.erase(it);
             messagesCount--;
         }
         return taken;

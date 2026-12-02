@@ -4321,6 +4321,14 @@ void Scheduler::rebalanceFlux()
     spillStatelessFlux();
 }
 
+// ModeFlux: whether a queued stateless request was handed over already --
+// only hand-overs count a stateless request forwarded. Moved once, it is
+// moved no more (spillStatelessFlux).
+static bool fluxMovedBefore(const faabric::Message& msg)
+{
+    return msg.forwardcount() > 0;
+}
+
 void Scheduler::spillStatelessFlux()
 {
     // Ablated rebalancing moves nothing.
@@ -4387,7 +4395,8 @@ void Scheduler::spillStatelessFlux()
 
     // The stateless queues' tails: requests start here oldest input first,
     // so the youngest over all of them go first -- those that would start
-    // here last. Per queue as many keys as could meet the goal on their own.
+    // here last -- of those not moved before. Per queue as many keys as
+    // could meet the goal on their own.
     struct StatelessTail
     {
         std::string userFuncPar;
@@ -4420,7 +4429,7 @@ void Scheduler::spillStatelessFlux()
               std::min({ depth,
                          fluxMigrateRequests,
                          static_cast<int>(std::ceil(goalUs / requestUs)) });
-            auto keys = queue->tailKeys(most);
+            auto keys = queue->tailKeys(most, fluxMovedBefore);
             if (!keys.empty()) {
                 tails.push_back(
                   { userFuncPar, userFunc, requestUs, std::move(keys), 0 });
@@ -4763,8 +4772,9 @@ Scheduler::FluxHandover Scheduler::migrateToWorkerFlux(
     for (const auto& [userFuncPar, count] : stateless) {
         int n =
           takeFromQueue(userFuncPar, [count](faabric::util::BatchQueue& q) {
-              // The last to start here: what would wait longest for it.
-              return q.takeLast(count);
+              // The last to start here: what would wait longest for it, of
+              // those not moved before.
+              return q.takeLast(count, fluxMovedBefore);
           });
         if (n > 0) {
             statelessTaken[userFuncPar] = n;

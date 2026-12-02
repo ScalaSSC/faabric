@@ -934,8 +934,11 @@ void StateAwareScheduler::setClusterWorkerStats(
         std::lock_guard<std::mutex> lock(fluxHistoryMx);
         if (done->stats.empty()) {
             fluxHistory.clear();
+            fluxStatsClockUs = 0;
+            fluxMergeAdvisedAtUs.clear();
         } else if (done->roundUs > 0) {
             fluxHistory.push_back(done);
+            fluxStatsClockUs += done->roundUs;
             double spanUs = 0;
             for (const auto& round : fluxHistory) {
                 spanUs += round->roundUs;
@@ -1398,9 +1401,13 @@ void StateAwareScheduler::planFluxMerges(
         return;
     }
     std::deque<std::shared_ptr<const FluxClusterSnapshot>> history;
+    double clockUs = 0;
+    std::map<std::string, double> advisedAtUs;
     {
         std::lock_guard<std::mutex> lock(fluxHistoryMx);
         history = fluxHistory;
+        clockUs = fluxStatsClockUs;
+        advisedAtUs = fluxMergeAdvisedAtUs;
     }
     double spanUs = 0;
     for (const auto& round : history) {
@@ -1498,8 +1505,18 @@ void StateAwareScheduler::planFluxMerges(
     };
 
     std::set<std::string> involved;
+    std::vector<std::string> advised;
     for (const auto& spread : spreads) {
         const std::string& userFunc = spread.userFunc;
+        // Not again within kFluxMergeSpacingSec of its last merge -- give or
+        // take half a round, as rounds come about a second apart -- so this
+        // one is planned on holdings taken after that one was carried out.
+        auto advisedIt = advisedAtUs.find(userFunc);
+        if (advisedIt != advisedAtUs.end() &&
+            clockUs - advisedIt->second + now.roundUs / 2 <
+              kFluxMergeSpacingSec * 1e6) {
+            continue;
+        }
         int unitsTotal = 0;
         for (const auto& [ip, units] : spread.holding) {
             unitsTotal += units;
@@ -1608,6 +1625,7 @@ void StateAwareScheduler::planFluxMerges(
                 oss << source << " ";
             }
             involved.insert(target);
+            advised.push_back(userFunc);
             SPDLOG_INFO("Flux advises merging {} onto {} from {}({} of {} "
                         "holders, peak load {:.2f} over the last {:.0f}s)",
                         userFunc,
@@ -1618,6 +1636,16 @@ void StateAwareScheduler::planFluxMerges(
                         peakLoad,
                         spanUs / 1e6);
             break;
+        }
+    }
+
+    // Unless a flush has reset the clock since.
+    if (!advised.empty()) {
+        std::lock_guard<std::mutex> lock(fluxHistoryMx);
+        if (fluxStatsClockUs >= clockUs) {
+            for (const auto& userFunc : advised) {
+                fluxMergeAdvisedAtUs[userFunc] = clockUs;
+            }
         }
     }
 }
@@ -6957,6 +6985,8 @@ void StateAwareScheduler::resetScheduler()
     {
         std::lock_guard<std::mutex> lock(fluxHistoryMx);
         fluxHistory.clear();
+        fluxStatsClockUs = 0;
+        fluxMergeAdvisedAtUs.clear();
     }
     {
         std::lock_guard<std::mutex> lock(fluxOffloadMx);
