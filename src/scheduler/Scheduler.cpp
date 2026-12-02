@@ -4331,11 +4331,14 @@ static bool fluxMovedBefore(const faabric::Message& msg)
 
 void Scheduler::spillStatelessFlux()
 {
-    // Ablated rebalancing moves nothing.
+    // Ablated rebalancing, all of it or that of stateless requests, moves
+    // nothing.
     if (scheduleMode != faabric::batch_scheduler::ModeFlux ||
         decentralScheduler.isPheromone() ||
         decentralScheduler.fluxDisabled(
-          StateAwareScheduler::kFluxDisableRebalance)) {
+          StateAwareScheduler::kFluxDisableRebalance) ||
+        decentralScheduler.fluxDisabled(
+          StateAwareScheduler::kFluxDisableStatelessRebalance)) {
         return;
     }
     // Where routing sends: its spares, then the rest -- never its cover

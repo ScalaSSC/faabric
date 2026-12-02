@@ -686,9 +686,14 @@ class StateAwareScheduler : public BatchScheduler
     // Targets are chosen by room alone: where the operator already is or
     // has warm executors counts nothing (eq:placement without P and omega).
     static constexpr int kFluxDisableAffinity = 4;
+    // No stateless rebalancing: queued stateless requests stay where routing
+    // sent them (spillStatelessFlux does nothing). Units of state still move
+    // and merge, and routing still sends new requests on as it would.
+    static constexpr int kFluxDisableStatelessRebalance = 8;
     // Every bit above; any other is no mechanism and is dropped.
     static constexpr int kFluxDisableAll =
-      kFluxDisableRebalance | kFluxDisableDownstream | kFluxDisableAffinity;
+      kFluxDisableRebalance | kFluxDisableDownstream | kFluxDisableAffinity |
+      kFluxDisableStatelessRebalance;
 
     // The bits kept, those that are mechanisms.
     int setFluxDisable(int value)
