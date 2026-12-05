@@ -405,6 +405,12 @@ void Scheduler::reset()
     }
     clearFluxMigrationState();
     {
+        std::lock_guard<std::mutex> lock(fluxEdgeMx);
+        fluxEdgeSetOff.clear();
+        fluxEdgeRatePerSec.clear();
+        fluxEdgeWindowStartUs = 0;
+    }
+    {
         std::lock_guard<std::mutex> lock(fluxParidxRunMx);
         fluxParidxLoad.clear();
         fluxOperatorRunning.clear();
@@ -755,7 +761,42 @@ void Scheduler::rollFluxParidxWindows()
     }
     fluxUnitWindowStartUs = nowUs;
 
+    {
+        std::lock_guard<std::mutex> edgeLock(fluxEdgeMx);
+        if (fluxEdgeWindowStartUs > 0 && nowUs > fluxEdgeWindowStartUs) {
+            int64_t windowUs = nowUs - fluxEdgeWindowStartUs;
+            fluxEdgeRatePerSec.clear();
+            for (auto& [edge, setOff] : fluxEdgeSetOff) {
+                if (setOff > 0) {
+                    fluxEdgeRatePerSec[edge] = setOff * 1e6 / windowUs;
+                }
+            }
+            fluxEdgeSetOff.clear();
+        }
+        fluxEdgeWindowStartUs = nowUs;
+    }
+
     rollFluxCapacity(nowUs, cpuNs, occupiedUs, queued);
+}
+
+void Scheduler::recordChainedCallsFlux(
+  const std::map<std::string, int64_t>& edges)
+{
+    if (scheduleMode != faabric::batch_scheduler::ModeFlux || edges.empty()) {
+        return;
+    }
+    auto dag = decentralScheduler.getFluxDag();
+    if (dag->sharedChildOps.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(fluxEdgeMx);
+    for (const auto& [edge, setOff] : edges) {
+        auto pos = edge.find('>');
+        if (pos != std::string::npos &&
+            dag->sharedChildOps.contains(edge.substr(pos + 1))) {
+            fluxEdgeSetOff[edge] += setOff;
+        }
+    }
 }
 
 void Scheduler::rollFluxCapacity(int64_t nowUs,
@@ -1182,6 +1223,12 @@ void Scheduler::fillFluxWorkerStats(faabric::WorkerStats& out)
         out.set_queuedstatelessworkus(work.statelessQueuedUs);
         // Of what arrives, only what must run here counts in its demand.
         out.set_arrivalchainworkus(work.pinnedUsPerSec);
+    }
+    {
+        std::lock_guard<std::mutex> lock(fluxEdgeMx);
+        for (const auto& [edge, rate] : fluxEdgeRatePerSec) {
+            (*out.mutable_fluxedgeratepersec())[edge] = rate;
+        }
     }
 
     auto* migration = out.mutable_fluxmigration();
@@ -2353,8 +2400,8 @@ void Scheduler::dispatchChainedMsgs()
         lock.unlock();
 
         // Chained calls set off here and kept here go straight into a batch:
-        // their work, for an exclusive stateless successor, is in its
-        // caller's chain work already.
+        // their work, for a stateless callee, is in its caller's chain work
+        // already.
         auto localIt = msgsCallMap.find(thisHost);
         if (localIt != msgsCallMap.end()) {
             enqueueMessageBatch(std::move(localIt->second), thisHost, true);

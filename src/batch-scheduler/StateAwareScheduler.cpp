@@ -187,9 +187,7 @@ bool StateAwareScheduler::registerApp(
     //
     // Which requests run where an operator runs: a chained stateless call
     // stays on the worker that made it, so an operator's stateless children
-    // run where it runs. A stateless operator called by more than one
-    // operator is left out: how much of it each caller sets off is not
-    // known, so for now it counts for none of them.
+    // run where it runs -- whoever else calls them too.
     auto dag = std::make_shared<FluxDag>();
     std::unordered_map<std::string, std::unordered_set<std::string>> callers;
     for (const auto& [src, dests] : application->getConnections()) {
@@ -204,11 +202,14 @@ bool StateAwareScheduler::registerApp(
             auto nodeIt = nodes.find(dest);
             if (nodeIt == nodes.end() ||
                 nodeIt->second->type != NodeType::STATELESS ||
-                callers[dest].size() != 1 || !seen.insert(dest).second) {
+                !seen.insert(dest).second) {
                 continue;
             }
             dag->localChildren[src].push_back(dest);
             dag->localChildOps.insert(dest);
+            if (callers[dest].size() > 1) {
+                dag->sharedChildOps.insert(dest);
+            }
         }
     }
     for (const auto& [name, node] : nodes) {
@@ -1214,10 +1215,22 @@ void StateAwareScheduler::computeDownstreamWorkFlux(
         return it == map.end() ? 0.0 : it->second;
     };
 
-    // Executor time a request of u brings to the worker it runs on: its own,
-    // and that of the children it sets off there -- each child being its
-    // caller's alone, a request of u sets off throughput(v) / throughput(u)
-    // of v.
+    // Chained requests set off per second along each edge to a child with
+    // several callers, over the whole cluster.
+    std::unordered_map<std::string, double> edgeRate;
+    if (!snapshot.dag->sharedChildOps.empty()) {
+        for (const auto& [ip, workerStats] : snapshot.stats) {
+            for (const auto& [edge, rate] : workerStats.fluxedgeratepersec()) {
+                edgeRate[edge] += rate;
+            }
+        }
+    }
+
+    // Executor time a request of u brings to the worker it runs on (eq.
+    // chain-work): its own, and that of the children it sets off there. A
+    // request of u sets off alpha(u, v) of v: throughput(v) / throughput(u)
+    // when u is v's only caller, else what the edge carried over
+    // throughput(u).
     std::unordered_map<std::string, double> localWorkUs;
     std::unordered_set<std::string> visiting;
     std::function<double(const std::string&)> localWorkOf =
@@ -1235,8 +1248,11 @@ void StateAwareScheduler::computeDownstreamWorkFlux(
         auto childrenIt = children.find(userFunc);
         if (callerRate > 0 && childrenIt != children.end()) {
             for (const auto& child : childrenIt->second) {
-                workUs +=
-                  valueOf(throughput, child) / callerRate * localWorkOf(child);
+                double childRate =
+                  snapshot.dag->sharedChildOps.contains(child)
+                    ? valueOf(edgeRate, fluxEdgeKey(userFunc, child))
+                    : valueOf(throughput, child);
+                workUs += childRate / callerRate * localWorkOf(child);
             }
         }
         visiting.erase(userFunc);

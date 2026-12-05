@@ -517,6 +517,10 @@ message WorkerStats{
     // for stateless operators. The rest is what is queued for its units of
     // state, which rebalancing goes by (state excess).
     double queuedStatelessWorkUs = 28;
+    // ModeFlux, per "caller>callee" operator pair: chained requests set off
+    // here per second over the last window, for callees with several callers
+    // only (FluxDag::sharedChildOps).
+    map<string, double> fluxEdgeRatePerSec = 29;
 }
 
 // ModeFlux: what one worker's scheduling, rebalancing and stats cost,

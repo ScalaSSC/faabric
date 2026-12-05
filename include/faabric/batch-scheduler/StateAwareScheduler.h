@@ -145,13 +145,18 @@ class StateAwareScheduler : public BatchScheduler
     // registerApp.
     struct FluxDag
     {
-        // Per operator, its stateless children whose only caller it is.
-        // Their requests run where it runs. A stateless operator with
-        // several callers is in none's list.
+        // Per operator, the stateless operators it calls directly
+        // (N^+(o)). Their requests run where it runs: chained stateless
+        // calls stay local.
         std::unordered_map<std::string, std::vector<std::string>> localChildren;
         // Every operator in some localChildren list: its requests are set
         // off here by work already counted with its caller's.
         std::unordered_set<std::string> localChildOps;
+        // Those of localChildOps called by more than one operator. How many
+        // of its requests one request of a caller sets off is measured per
+        // edge (WorkerStats::fluxEdgeRatePerSec); for a single caller it is
+        // simply the two operators' throughputs over each other.
+        std::unordered_set<std::string> sharedChildOps;
         // The stateful operators, partitioned or not: their requests can
         // only go to their unit's owner.
         std::unordered_set<std::string> statefulOps;
@@ -263,8 +268,7 @@ class StateAwareScheduler : public BatchScheduler
         // -- chained stateless calls stay local -- so this is the work one of
         // its requests brings to a worker besides its own. Stateful
         // operators downstream count nothing: their requests go to their
-        // unit's owner. Nor do stateless ones with several callers (see
-        // FluxDag::localChildren).
+        // unit's owner.
         std::unordered_map<std::string, double> downstreamWorkUs;
         // Time from the stats round before to this one; 0 for the first.
         double roundUs = 0;
@@ -812,6 +816,14 @@ class StateAwareScheduler : public BatchScheduler
     static std::string fluxOwnerKey(const std::string& unitKey);
 
     static std::string fluxEpochKey(const std::string& unitKey);
+
+    // The key of the edge from operator `caller` to `callee` (user_func
+    // each) in WorkerStats::fluxEdgeRatePerSec.
+    static std::string fluxEdgeKey(const std::string& caller,
+                                   const std::string& callee)
+    {
+        return caller + ">" + callee;
+    }
 
     // Whether ModeFlux treats `node` as partitioned: keyed state, one paridx
     // split into shards.

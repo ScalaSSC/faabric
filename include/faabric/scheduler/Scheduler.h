@@ -68,6 +68,12 @@ class Scheduler
     void enqueueChainedCalls(
       std::vector<std::unique_ptr<faabric::Message>> msgs);
 
+    // ModeFlux: chained requests a function running here just set off, per
+    // "caller>callee" operator pair (fluxEdgeKey). Only the edges into a
+    // stateless operator with several callers are counted; see
+    // FluxDag::sharedChildOps.
+    void recordChainedCallsFlux(const std::map<std::string, int64_t>& edges);
+
     void enqueueSetResults(std::shared_ptr<faabric::BatchExecuteRequest> req);
 
     // Dispatches batches from one queue for up to batchCheckPeriod. Returns
@@ -455,8 +461,8 @@ class Scheduler
         int64_t finished = 0;
         // Requests queued here in the current window, and of those, the ones
         // that came from elsewhere rather than from functions that ran here.
-        // For an exclusive stateless successor only the latter are new work:
-        // the rest is in its caller's chain work.
+        // For a stateless operator some other calls, only the latter are new
+        // work: the rest is in its callers' chain work.
         int64_t arrived = 0;
         int64_t arrivedExternal = 0;
         // The last complete window: requests finished per second, and the
@@ -502,6 +508,14 @@ class Scheduler
     };
     std::map<std::string, FluxUnitRate> fluxUnitRates;
     int64_t fluxUnitWindowStartUs = 0;
+
+    // ModeFlux: chained requests set off here per edge (see
+    // recordChainedCallsFlux), over the same windows as fluxParidxLoad: the
+    // current window's count, and the last complete window's rate.
+    std::mutex fluxEdgeMx;
+    std::map<std::string, int64_t> fluxEdgeSetOff;
+    std::map<std::string, double> fluxEdgeRatePerSec;
+    int64_t fluxEdgeWindowStartUs = 0;
 
     // Counts requests just queued here: per paridx (user/func/par), and per
     // unit of state for those addressing one. Applied in one go per batch.
