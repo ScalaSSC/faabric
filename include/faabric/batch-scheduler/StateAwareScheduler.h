@@ -1007,6 +1007,12 @@ class StateAwareScheduler : public BatchScheduler
                                 const std::unique_ptr<Message>& msg,
                                 FluxOpRoutes& routes);
 
+    // Every mode but ModeFlux: whether a queued request of a shuffled (not
+    // partitioned) stateful operator can run here on the paridx it already
+    // carries, that paridx still being held here. scheduleMessage would deal
+    // it a new paridx instead.
+    bool keepsLocalShuffledParidx(const faabric::Message& msg);
+
     std::vector<std::string> scheduleMessagesBatch(
       const HostMap& hostMap,
       const std::vector<std::unique_ptr<faabric::Message>>& msgs);

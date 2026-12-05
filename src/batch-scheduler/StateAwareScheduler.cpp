@@ -2684,6 +2684,27 @@ std::string StateAwareScheduler::scheduleMessage(
     return host;
 }
 
+bool StateAwareScheduler::keepsLocalShuffledParidx(const faabric::Message& msg)
+{
+    if (scheduleMode == ModeFlux) {
+        return false;
+    }
+    std::string userFunc = msg.user() + "_" + msg.function();
+    faabric::util::SharedLock lock(scheduleMx);
+    auto parIt = functionParallelism.find(userFunc);
+    // Stateless, or partitioned: the key's hash names the paridx.
+    if (parIt == functionParallelism.end() ||
+        statePartitionBy.contains(userFunc)) {
+        return false;
+    }
+    int parIdx = msg.parallelismid();
+    if (parIdx < 0 || parIdx >= parIt->second) {
+        return false;
+    }
+    auto hostIt = stateHost.find(userFunc + "_" + std::to_string(parIdx));
+    return hostIt != stateHost.end() && hostIt->second == localHost;
+}
+
 std::vector<std::string> StateAwareScheduler::scheduleMessagesBatch(
   const HostMap& hostMap,
   const std::vector<std::unique_ptr<faabric::Message>>& msgs)

@@ -1822,8 +1822,18 @@ bool Scheduler::executeBatchForQueue(const std::string& userFuncPar,
                 // which clears the operators map before refilling it: a
                 // lookup in between throws and kills the dispatch thread.
                 faabric::util::SharedLock routeLock(routeSwapMx);
-                host =
-                  decentralScheduler.scheduleMessage(routableHosts(), *src);
+                // A shuffled stateful request routed again would be dealt a
+                // new paridx, and then run here on that paridx's executors
+                // under this queue's cap -- which never binds them, so a
+                // backlog grew executors without limit. It stays on the
+                // paridx it has while that is held here.
+                if (decentralScheduler.keepsLocalShuffledParidx(*src)) {
+                    src->set_isscheduledlocally(true);
+                    host = thisHost;
+                } else {
+                    host =
+                      decentralScheduler.scheduleMessage(routableHosts(), *src);
+                }
             }
             if (host != thisHost) {
                 if (fluxStatefulQueue) {
