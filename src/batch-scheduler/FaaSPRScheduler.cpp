@@ -268,18 +268,50 @@ void StateAwareScheduler::rescheduleAppFaaSPR(
                 }
             }
         } else if (op.node->type == PARTITIONED_STATEFUL) {
-            // One paridx per worker with instances, in worker order, its
-            // keys in proportion to them.
-            int idx = 0;
+            // One paridx per worker with instances, its keys in proportion to
+            // them. A worker keeps the paridx it held while that number is
+            // still in use: the ring plants a paridx's points by its number,
+            // so renumbering would move nearly every key -- its state, and
+            // the requests queued for it -- at every re-plan.
+            std::vector<int> holders;
             for (int j = 0; j < n; j++) {
-                if (P[i][j] == 0) {
+                if (P[i][j] > 0) {
+                    holders.push_back(j);
+                }
+            }
+            const int p = static_cast<int>(holders.size());
+            std::vector<int> idxOf(n, -1);
+            std::vector<bool> taken(p, false);
+            for (int k = 0; k < p; k++) {
+                auto oldIt =
+                  oldStateHost.find(op.name + "_" + std::to_string(k));
+                if (oldIt == oldStateHost.end()) {
                     continue;
                 }
-                newParStateReqWeight[op.name][idx] = P[i][j] / total;
-                newStateHost[op.name + "_" + std::to_string(idx)] = hosts[j];
-                idx++;
+                auto hIt = hostIndex.find(oldIt->second);
+                if (hIt != hostIndex.end() && P[i][hIt->second] > 0 &&
+                    idxOf[hIt->second] < 0) {
+                    idxOf[hIt->second] = k;
+                    taken[k] = true;
+                }
             }
-            newFunctionParallelism[op.name] = idx;
+            int next = 0;
+            for (int j : holders) {
+                if (idxOf[j] >= 0) {
+                    continue;
+                }
+                while (taken[next]) {
+                    next++;
+                }
+                idxOf[j] = next;
+                taken[next] = true;
+            }
+            for (int j : holders) {
+                newParStateReqWeight[op.name][idxOf[j]] = P[i][j] / total;
+                newStateHost[op.name + "_" + std::to_string(idxOf[j])] =
+                  hosts[j];
+            }
+            newFunctionParallelism[op.name] = p;
         } else {
             // Shuffled: its declared paridx over its workers in proportion
             // to their instances (largest remainder), each kept where it

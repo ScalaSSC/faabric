@@ -1888,6 +1888,16 @@ bool Scheduler::executeBatchForQueue(const std::string& userFuncPar,
                 } else {
                     host =
                       decentralScheduler.scheduleMessage(routableHosts(), *src);
+                    // Routed here again but onto another paridx -- a re-plan
+                    // moved its key to another unit held here: it would run
+                    // on that paridx's executors under this queue's cap,
+                    // which never binds them (claimExecutor takes the
+                    // message's pool), and a backlog grew executors without
+                    // limit. It goes into that paridx's own queue instead,
+                    // routed like any request set off here.
+                    if (host == thisHost && executorPoolKey(*src) != funcStr) {
+                        host.clear();
+                    }
                 }
             }
             if (host != thisHost) {
