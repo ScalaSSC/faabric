@@ -94,6 +94,9 @@ void serializeScheduledOperatorMap(
         for (auto const& [ip, n] : op.executorDist) {
             (*pbOp->mutable_executor_dist())[ip] = n;
         }
+        for (auto const& [ip, rate] : op.capacityRate) {
+            (*pbOp->mutable_capacity_rate())[ip] = rate;
+        }
 
         pbOp->set_local_type(toProto(op.localType));
     }
@@ -140,6 +143,9 @@ parseScheduledOperatorMap(const faabric::planner::SyncStatesInfoRequest& req)
         }
         for (auto const& entry : pbOp.executor_dist()) {
             sop.executorDist[entry.first] = entry.second;
+        }
+        for (auto const& entry : pbOp.capacity_rate()) {
+            sop.capacityRate[entry.first] = entry.second;
         }
 
         // use the same key as your original map

@@ -109,6 +109,9 @@ struct ScheduledOperator
     // filled in by the Binpack scheduler (mode 0); when empty the worker falls
     // back to deriving replicas from weightDist * maxExecutors.
     std::map<std::string, int> executorDist;
+    // IP -> requests per second this operator's instances there can take
+    // (ModeFaaSPR only; see StateAwareScheduler::rescheduleAppFaaSPR).
+    std::map<std::string, double> capacityRate;
     enum LocalStatelessOperatorType localType = UNKNOWN;
 };
 

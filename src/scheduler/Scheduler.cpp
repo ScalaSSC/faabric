@@ -1874,7 +1874,8 @@ bool Scheduler::executeBatchForQueue(const std::string& userFuncPar,
                 // under this queue's cap -- which never binds them, so a
                 // backlog grew executors without limit. It stays on the
                 // paridx it has while that is held here.
-                if (decentralScheduler.keepsLocalShuffledParidx(*src)) {
+                if (decentralScheduler.keepsLocalShuffledParidx(*src) ||
+                    decentralScheduler.keepsLocalStatelessFaaSPR(*src)) {
                     src->set_isscheduledlocally(true);
                     host = thisHost;
                 } else {

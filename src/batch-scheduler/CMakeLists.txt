@@ -10,6 +10,8 @@ faabric_lib(batch_scheduler
     BatchScheduler.cpp
     BinPackScheduler.cpp
     StateAwareScheduler.cpp
+    FaaSPRPlacement.cpp
+    FaaSPRScheduler.cpp
     DecentralizedScheduler.cpp
 )
 

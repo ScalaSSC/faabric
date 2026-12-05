@@ -314,7 +314,7 @@ class ApplicationMetrics
 
     // user_func : executor time its requests took since the last reset, in
     // us -- arrival rate times execution time, over the same span.
-    std::map<std::string, double> getOpExecutorTimeUs()
+    std::map<std::string, double> getOpExecutorTimeUs() const
     {
         faabric::util::FullLock lock(opMx);
         std::map<std::string, double> work;

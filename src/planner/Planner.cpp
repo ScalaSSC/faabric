@@ -1373,6 +1373,8 @@ bool Planner::resetParameter(
         "faasflow_degrade_pct",
         "faasflow_repartition_cooldown",
         "faasflow_latency_window",
+        "faaspr_net_us",
+        "faaspr_cold_start_us",
         "stable_warmup_sec",
         "input_batch_linger_us",
         "input_batch_max",
@@ -1508,6 +1510,20 @@ bool Planner::resetParameter(
             }
             SPDLOG_INFO("Planner FaaSFlow adaptive worker count: {}",
                         value == 1 ? "ON" : "OFF");
+        } else if (key == "faaspr_net_us") {
+            // Mode 14: cost of one cross-worker chained call, weighting the
+            // edges of FaaSPR's grouping.
+            if (stateAwareScheduler) {
+                stateAwareScheduler->setFaaSPRNetUs(value);
+            }
+            SPDLOG_INFO("Planner FaaSPR cross-worker call cost: {} us", value);
+        } else if (key == "faaspr_cold_start_us") {
+            // Mode 14: worth of keeping an instance where it was, in place of
+            // the paper's cold start.
+            if (stateAwareScheduler) {
+                stateAwareScheduler->setFaaSPRColdStartUs(value);
+            }
+            SPDLOG_INFO("Planner FaaSPR instance reuse worth: {} us", value);
         } else if (key == "stable_warmup_sec") {
             // Experiments: the *Stable latencies leave out the first this
             // many seconds of a run.

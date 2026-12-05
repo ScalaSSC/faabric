@@ -47,13 +47,10 @@ enum ScheduleMode : int
     // ownership, which is claimed on demand in Redis by whichever scheduler
     // routes the first request for it.
     ModeFlux = 12,
-    // Pheromone (Yu et al., NSDI'23), a baseline. Its operators are not
-    // pinned either, so it runs on ModeFlux's machinery: setting it makes
-    // scheduleMode read ModeFlux, with isPheromone() true. It keeps no state
-    // owners and moves nothing: state lives in Redis, every request runs on
-    // the worker it reaches if an executor there is idle, and goes to the
-    // planner, acting as Pheromone's coordinator, if none frees up soon.
+    // Pheromone (Yu et al., NSDI'23), a baseline. 
     ModePheromone = 13,
+    // FaaSPR (Jia et al., ToN'25), a baseline.
+    ModeFaaSPR = 14,
 };
 
 // Pheromone: when a request first found no idle executor on its worker (us);
@@ -1153,6 +1150,28 @@ class StateAwareScheduler : public BatchScheduler
 
     void rescheduleAppFaaSFlow(const HostMap& hostMap);
 
+    /**
+     * ModeFaaSPR: place every operator's instances, and its units of state,
+     * by FaaSPR's Algorithms 1 and 2 over all of `hostMap`, one server group.
+     * Instances per operator: its request rate over the last interval times
+     * the executor time one takes, over alpha (0.9). Edges weigh the expected
+     * cross-worker cost of one request of their source (calls per request x
+     * faasprNetUs); keeping an instance where it was is worth
+     * faasprColdStartUs, in place of the paper's cold start. Without metrics,
+     * every operator gets an equal share of the slots.
+     */
+    void rescheduleAppFaaSPR(
+      const HostMap& hostMap,
+      const faabric::planner::ApplicationMetrics* metrics);
+
+    // ModeFaaSPR, worker: whether a queued stateless request runs here, its
+    // operator having instances here, rather than being routed again.
+    bool keepsLocalStatelessFaaSPR(const faabric::Message& msg);
+
+    // ModeFaaSPR, planner: see rescheduleAppFaaSPR.
+    void setFaaSPRNetUs(int us) { faasprNetUs = std::max(0, us); }
+    void setFaaSPRColdStartUs(int us) { faasprColdStartUs = std::max(0, us); }
+
     void rescheduleAppFaaSFlowAdaptive(
       const HostMap& hostMap,
       const faabric::planner::ApplicationMetrics* metrics);
@@ -1425,6 +1444,48 @@ class StateAwareScheduler : public BatchScheduler
 
     // Schedule mode 3 only; see setFaaSFlowAdaptiveHosts.
     bool faasFlowAdaptiveHosts = true;
+
+    // ModeFaaSPR. See rescheduleAppFaaSPR. The paper's constants: a
+    // horizontal group holds at least kFaaSPRHGLimit instances of each of its
+    // operators; routing loads an instance to kFaaSPRAlpha of its capacity.
+    static constexpr int kFaaSPRHGLimit = 4;
+    static constexpr double kFaaSPRAlpha = 0.9;
+    std::atomic<int> faasprNetUs{ 1000 };
+    std::atomic<int> faasprColdStartUs{ 10000 };
+    // Planner, guarded by scheduleMx: per operator, its request count at the
+    // last re-plan and its smoothed request rate; when that was; and the
+    // instances each worker had (operator -> ip -> instances).
+    std::map<std::string, long> faasprLastCount;
+    std::map<std::string, double> faasprRate;
+    int64_t faasprLastPlanUs = 0;
+    std::map<std::string, std::map<std::string, int>> faasprLastPlacement;
+    // Worker: requests this worker kept for itself per operator in the
+    // current second, against its capacity there (ScheduledOperator::
+    // capacityRate).
+    struct FaaSPRLocalBudget
+    {
+        int64_t windowStartUs = 0;
+        double used = 0;
+    };
+    std::mutex faasprBudgetMx;
+    std::unordered_map<std::string, FaaSPRLocalBudget> faasprBudget;
+    std::atomic<uint64_t> faasprLocalRr{ 0 };
+
+    // ModeFaaSPR, worker: take one of this second's local slots for a
+    // request of `userFunc`, if its instances here have any left.
+    bool faasprTakeLocal(const std::string& userFunc);
+
+    // ModeFaaSPR: a stateless request goes to this worker while its
+    // instances here have capacity left this second, else by instance share
+    // to another; the planner routes by instance share.
+    std::string scheduleStatelessMessageFaaSPR(
+      const std::string& userFunc,
+      const HostMap& hostMap,
+      const std::unique_ptr<Message>& msg);
+
+    // ModeFaaSPR, worker: a paridx of shuffled stateful `userFunc` held
+    // here, if any and there is capacity left this second; else -1.
+    int faasprLocalParidx(const std::string& userFunc);
 
     // Per-worker capacity safety margin for groupNodesCapacity. Default matches
     // the planner's workerLoadHeadroom default.

@@ -173,6 +173,9 @@ message ScheduledOperator {
   // 0 only). When present, the worker uses these counts verbatim instead of
   // deriving replica counts from weight_dist * maxExecutors.
   map<string, int32> executor_dist = 9;
+  // Requests per second the operator's instances on each host can take
+  // (FaaSPR, mode 14, only).
+  map<string, double> capacity_rate = 10;
 }
 
 message SyncStatesInfoRequest {

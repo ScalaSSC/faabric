@@ -2647,6 +2647,18 @@ std::string StateAwareScheduler::scheduleStatefulMessage(
   std::string& userFunc,
   const std::unique_ptr<Message>& msg)
 {
+    // ModeFaaSPR, worker: a shuffled request stays on a paridx held here
+    // while its instances here have capacity left.
+    if (scheduleMode == ModeFaaSPR && !isplanner) {
+        int localIdx = faasprLocalParidx(userFunc);
+        if (localIdx >= 0) {
+            msg->set_messagetype(1);
+            msg->set_hash(0);
+            msg->set_parallelismid(localIdx);
+            return localHost;
+        }
+    }
+
     auto parallelismInfo = getHashAndParallelismIndex(userFunc, *msg);
     std::string userFuncPar =
       userFunc + "_" + std::to_string(parallelismInfo.parallelismIdx);
@@ -2860,6 +2872,8 @@ std::string StateAwareScheduler::scheduleMessage(
         if (scheduleMode == ModeBinpack || scheduleMode == ModeApportion ||
             scheduleMode == ModeStepConf) {
             host = scheduleStatelessMessageApportion(userFunc, hostMap, msg);
+        } else if (scheduleMode == ModeFaaSPR) {
+            host = scheduleStatelessMessageFaaSPR(userFunc, hostMap, msg);
         } else {
             // when scheduleMode is 3, 4, 7, we use round robin
             host = scheduleStatelessMessageRoundRobin(userFunc, hostMap, msg);
@@ -3412,6 +3426,12 @@ void StateAwareScheduler::scheduleApp(const HostMap& hostMap)
         return;
     }
 
+    // Before quantiseResources, which may overwrite processedTuples.
+    if (scheduleMode == ModeFaaSPR) {
+        rescheduleAppFaaSPR(hostMap, nullptr);
+        return;
+    }
+
     // TODO - scale the number of hosts.
     application->quantiseResources(hostMap.size(), scheduleMode);
     application->showConnections();
@@ -3746,6 +3766,12 @@ void StateAwareScheduler::rescheduleApp(
     auto& appNodes = application->getNodes();
     if (appNodes.empty()) {
         SPDLOG_WARN("No nodes recorded in the application");
+        return;
+    }
+
+    // Before quantiseResources, which may overwrite processedTuples.
+    if (scheduleMode == ModeFaaSPR) {
+        rescheduleAppFaaSPR(hostMap, metrics);
         return;
     }
 
@@ -7191,6 +7217,14 @@ void StateAwareScheduler::resetScheduler()
     fluxRingShards.clear();
     fluxStaticWork.clear();
     fluxStaticPlaced.store(false, std::memory_order_release);
+    faasprLastCount.clear();
+    faasprRate.clear();
+    faasprLastPlanUs = 0;
+    faasprLastPlacement.clear();
+    {
+        std::lock_guard<std::mutex> lock(faasprBudgetMx);
+        faasprBudget.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(fluxAssignedMx);
         fluxAssignedSinceStats.clear();
