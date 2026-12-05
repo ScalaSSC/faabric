@@ -1756,6 +1756,16 @@ void Planner::rescheduleApp(int rescheduleMode,
         }
     }
 
+    // ModeFlux under a static placement, after the warm-up: place the state
+    // again, by the work each operator showed. Nothing is in flight, so
+    // nothing moves: the workers drop what they hold (initialize below) and
+    // start again empty, as the pinning modes do here.
+    if (scheduleMode == batch_scheduler::ModeFlux && rescheduleMode == 1 &&
+        state.applicationMetrics) {
+        stateAwareScheduler->replaceStaticStateFlux(
+          state.activeHosts, state.applicationMetrics->getOpExecutorTimeUs());
+    }
+
     // Update the application node processed tuples.
     // Fetch the workload from metrics at first.
     auto operatorWorkloadMap = state.applicationMetrics->getOptWorkloads();

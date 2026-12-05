@@ -747,14 +747,29 @@ class StateAwareScheduler : public BatchScheduler
      * ModeFlux, for experiments only: where state is put, instead of every
      * unit of an operator on its home.
      *  1: spread -- unit i on the i-th host (mod hosts);
-     *  2: by operator -- each stateful operator on a run of as many hosts as
-     *     its declared parallelism, operators one after another in name
-     *     order, its units spread over that run.
+     *  2: by operator -- each stateful operator on a run of workers of its
+     *     own, operators one after another in name order, its units spread
+     *     over its run. How many workers each gets follows its work (see
+     *     fluxStaticByOpLayout): the declared parallelism until the work is
+     *     measured (replaceStaticStateFlux).
      * Either way state then stays put (fluxStatePinned): no unit moves, and
      * the planner advises no merges. Queued stateless requests still move,
-     * unless kFluxDisableRebalance.
+     * unless kFluxDisableRebalance. The planner places every stateful
+     * operator, over all workers, before it routes the first input
+     * (placeStaticStateFlux): a worker routing to it later only reads that.
      */
     void setFluxStaticPlacement(int value) { fluxStaticPlacement = value; }
+
+    // Planner, ModeFlux, static placement: place every stateful operator of
+    // the application now, over `hostMap`, unless done already.
+    void placeStaticStateFlux(const HostMap& hostMap);
+
+    // Planner, ModeFlux, static placement, with nothing in flight: forget
+    // where every unit is -- here and in Redis -- and place them all again,
+    // by operator (placement 2) to the measured `work` (user_func : executor
+    // time). The workers drop what they hold themselves (updateStatesInfo).
+    void replaceStaticStateFlux(const HostMap& hostMap,
+                                std::map<std::string, double> work);
 
     // Whether any of `mechanisms` (kFluxDisable* bits) is switched off.
     bool fluxDisabled(int mechanisms) const
@@ -1361,6 +1376,31 @@ class StateAwareScheduler : public BatchScheduler
     // otherwise.
     std::string fluxStaticOwner(const std::string& unitKey,
                                 const HostMap& hostMap);
+
+    /**
+     * Placement 2 over `n` workers: user_func : (first worker, workers) of
+     * every stateful operator. Each operator gets one worker, and every
+     * further worker goes to the operator whose workers carry the most of it
+     * (work / workers; D'Hondt), which keeps the most any worker carries as
+     * small as whole workers allow -- but never more workers than it has
+     * units. The runs follow one another in name order. With more operators
+     * than workers each gets one worker, the heaviest first onto the least
+     * loaded. The work is fluxStaticWork, or the declared parallelism before
+     * any is measured. Caller holds scheduleMx.
+     */
+    std::map<std::string, std::pair<int, int>> fluxStaticByOpLayout(
+      int n) const;
+
+    // The units of a stateful operator: the shards of paridx 0 if
+    // partitioned, its paridx otherwise.
+    std::vector<std::string> fluxUnitsOf(const std::string& userFunc,
+                                         const Node& node) const;
+
+    // Planner, placement 2: user_func : executor time measured for it (see
+    // replaceStaticStateFlux); empty until then. Guarded by scheduleMx.
+    std::map<std::string, double> fluxStaticWork;
+    // Planner: placeStaticStateFlux has placed every stateful operator.
+    std::atomic<bool> fluxStaticPlaced{ false };
 
     bool isplanner = true;
     int scheduleMode = 0;

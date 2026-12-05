@@ -312,6 +312,19 @@ class ApplicationMetrics
         return operatorWorkloadMap;
     }
 
+    // user_func : executor time its requests took since the last reset, in
+    // us -- arrival rate times execution time, over the same span.
+    std::map<std::string, double> getOpExecutorTimeUs()
+    {
+        faabric::util::FullLock lock(opMx);
+        std::map<std::string, double> work;
+        for (const auto& [instName, instancePtr] : instances) {
+            auto [user, func, par] = util::splitUserFuncPar(instName);
+            work[user + "_" + func] += instancePtr->getExecutorTimeUs();
+        }
+        return work;
+    }
+
     std::map<std::string, std::map<std::string, int>> getEdgeWeightMap() const
     {
         faabric::util::FullLock lock(opMx);

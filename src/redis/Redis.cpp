@@ -320,6 +320,33 @@ void Redis::del(const std::string& key)
     safeRedisCommand(context, "DEL %s", key.c_str());
 }
 
+void Redis::delMany(const std::vector<std::string>& keys)
+{
+    if (keys.empty()) {
+        return;
+    }
+    std::vector<const char*> argv;
+    std::vector<size_t> argvLen;
+    argv.reserve(keys.size() + 1);
+    argvLen.reserve(keys.size() + 1);
+    argv.push_back("DEL");
+    argvLen.push_back(3);
+    for (const auto& key : keys) {
+        argv.push_back(key.c_str());
+        argvLen.push_back(key.size());
+    }
+    auto reply = wrapReply((redisReply*)redisCommandArgv(
+      context, static_cast<int>(argv.size()), argv.data(), argvLen.data()));
+    if (reply == nullptr) {
+        SPDLOG_ERROR("No reply deleting {} keys", keys.size());
+        throw std::runtime_error("No reply deleting keys in Redis");
+    }
+    if (reply->type == REDIS_REPLY_ERROR) {
+        SPDLOG_ERROR("Failed to delete {} keys - {}", keys.size(), reply->str);
+        throw std::runtime_error("Failed to delete keys in Redis");
+    }
+}
+
 void Redis::setRange(const std::string& key,
                      long offset,
                      const uint8_t* value,

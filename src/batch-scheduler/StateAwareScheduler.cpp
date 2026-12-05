@@ -447,17 +447,7 @@ void StateAwareScheduler::initOperatorStateFlux(const std::string& userFunc,
       placedStatically ? std::string("static") : fluxHomeOf(userFunc, hostMap);
 
     int parallelism = fluxParallelism(node);
-    std::vector<std::string> units;
-    if (fluxIsPartitioned(node)) {
-        int shards = fluxPartitionShards > 0 ? fluxPartitionShards : 1;
-        for (int shard = 0; shard < shards; shard++) {
-            units.push_back(fluxUnitKey(userFunc + "_0", shard));
-        }
-    } else {
-        for (int idx = 0; idx < parallelism; idx++) {
-            units.push_back(userFunc + "_" + std::to_string(idx));
-        }
-    }
+    std::vector<std::string> units = fluxUnitsOf(userFunc, node);
 
     // Claim the whole set, in one Redis round trip, before taking the lock:
     // holding scheduleMx across it would serialise all routing on this host.
@@ -529,29 +519,215 @@ std::string StateAwareScheduler::fluxStaticOwner(const std::string& unitKey,
         return *hosts[index % n];
     }
 
-    // By operator: stateful operators in name order, each on a run of as
-    // many hosts as its declared parallelism, one run after another.
+    // By operator: its units over its own run of workers.
     std::string userFunc = user + "_" + func;
+    std::pair<int, int> run{ 0, n };
+    {
+        faabric::util::SharedLock lock(scheduleMx);
+        auto layout = fluxStaticByOpLayout(n);
+        auto it = layout.find(userFunc);
+        if (it == layout.end()) {
+            return *hosts[index % n];
+        }
+        run = it->second;
+    }
+    auto [start, width] = run;
+    return *hosts[(start + index % width) % n];
+}
+
+std::vector<std::string> StateAwareScheduler::fluxUnitsOf(
+  const std::string& userFunc,
+  const Node& node) const
+{
+    std::vector<std::string> units;
+    if (fluxIsPartitioned(node)) {
+        int shards = fluxPartitionShards > 0 ? fluxPartitionShards : 1;
+        for (int shard = 0; shard < shards; shard++) {
+            units.push_back(fluxUnitKey(userFunc + "_0", shard));
+        }
+    } else {
+        int parallelism = fluxParallelism(node);
+        for (int idx = 0; idx < parallelism; idx++) {
+            units.push_back(userFunc + "_" + std::to_string(idx));
+        }
+    }
+    return units;
+}
+
+std::map<std::string, std::pair<int, int>>
+StateAwareScheduler::fluxStaticByOpLayout(int n) const
+{
+    std::map<std::string, std::pair<int, int>> layout;
+    if (!application || n <= 0) {
+        return layout;
+    }
+
+    struct Op
+    {
+        const std::string* name;
+        double work;
+        int maxWorkers;
+        int workers = 1;
+    };
+    std::vector<Op> ops;
+    double measured = 0;
+    for (const auto& [name, work] : fluxStaticWork) {
+        measured += std::max(0.0, work);
+    }
+    for (const auto& [name, node] : application->getNodes()) {
+        if (node->type == NodeType::STATELESS) {
+            continue;
+        }
+        double work = std::max(1, node->parallelism);
+        if (measured > 0) {
+            auto it = fluxStaticWork.find(name);
+            work = it != fluxStaticWork.end() ? std::max(0.0, it->second) : 0;
+        }
+        int units = fluxIsPartitioned(*node) ? std::max(1, fluxPartitionShards)
+                                             : fluxParallelism(*node);
+        ops.push_back({ &name, work, std::min(units, n) });
+    }
+    int m = static_cast<int>(ops.size());
+    if (m == 0) {
+        return layout;
+    }
+
+    if (m > n) {
+        std::vector<int> order(m);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return ops[a].work > ops[b].work;
+        });
+        std::vector<double> load(n, 0);
+        for (int i : order) {
+            int host = static_cast<int>(
+              std::min_element(load.begin(), load.end()) - load.begin());
+            load[host] += ops[i].work;
+            layout[*ops[i].name] = { host, 1 };
+        }
+        return layout;
+    }
+
+    for (int left = n - m; left > 0; left--) {
+        int best = -1;
+        double bestLoad = -1;
+        for (int i = 0; i < m; i++) {
+            if (ops[i].workers >= ops[i].maxWorkers) {
+                continue;
+            }
+            double perWorker = ops[i].work / ops[i].workers;
+            if (perWorker > bestLoad) {
+                best = i;
+                bestLoad = perWorker;
+            }
+        }
+        if (best < 0) {
+            // Every operator on as many workers as it has units.
+            break;
+        }
+        ops[best].workers++;
+    }
     int start = 0;
-    int width = 1;
+    for (const auto& op : ops) {
+        layout[*op.name] = { start, op.workers };
+        start += op.workers;
+    }
+    return layout;
+}
+
+void StateAwareScheduler::placeStaticStateFlux(const HostMap& hostMap)
+{
+    if (scheduleMode != ModeFlux || !isplanner || !fluxStatePinned() ||
+        hostMap.empty() || fluxStaticPlaced.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::vector<std::pair<std::string, std::shared_ptr<Node>>> ops;
+    std::map<std::string, std::pair<int, int>> layout;
+    std::map<std::string, double> work;
     {
         faabric::util::SharedLock lock(scheduleMx);
         if (!application) {
-            return *hosts[index % n];
+            return;
         }
         for (const auto& [name, node] : application->getNodes()) {
-            if (node->type == NodeType::STATELESS) {
-                continue;
+            if (node->type != NodeType::STATELESS) {
+                ops.emplace_back(name, node);
             }
-            int declared = std::clamp(node->parallelism, 1, n);
-            if (name == userFunc) {
-                width = declared;
-                break;
-            }
-            start += declared;
         }
+        layout = fluxStaticByOpLayout(static_cast<int>(hostMap.size()));
+        work = fluxStaticWork;
     }
-    return *hosts[(start + index % width) % n];
+    for (const auto& [name, node] : ops) {
+        initOperatorStateFlux(name, *node, hostMap);
+    }
+    fluxStaticPlaced.store(true, std::memory_order_release);
+
+    if (fluxStaticPlacement.load() != 2) {
+        return;
+    }
+    double total = 0;
+    for (const auto& [name, w] : work) {
+        total += std::max(0.0, w);
+    }
+    for (const auto& [name, run] : layout) {
+        auto it = work.find(name);
+        double share =
+          total > 0 && it != work.end() ? std::max(0.0, it->second) / total : 0;
+        SPDLOG_INFO("Flux static by operator: {} on workers {}..{} of {} ({}, "
+                    "work share {:.3f}, {:.3f} per worker)",
+                    name,
+                    run.first,
+                    run.first + run.second - 1,
+                    hostMap.size(),
+                    total > 0 ? "measured" : "declared parallelism",
+                    share,
+                    share / run.second);
+    }
+}
+
+void StateAwareScheduler::replaceStaticStateFlux(
+  const HostMap& hostMap,
+  std::map<std::string, double> work)
+{
+    if (scheduleMode != ModeFlux || !isplanner || !fluxStatePinned()) {
+        return;
+    }
+
+    std::vector<std::string> keys;
+    {
+        faabric::util::FullLock lock(scheduleMx);
+        double total = 0;
+        for (const auto& [name, w] : work) {
+            total += std::max(0.0, w);
+        }
+        if (total > 0) {
+            fluxStaticWork = std::move(work);
+        } else {
+            SPDLOG_WARN("Flux static placement: no work measured, placing by "
+                        "declared parallelism");
+        }
+        if (application) {
+            for (const auto& [name, node] : application->getNodes()) {
+                if (node->type == NodeType::STATELESS) {
+                    continue;
+                }
+                for (const auto& unit : fluxUnitsOf(name, *node)) {
+                    keys.push_back(fluxOwnerKey(unit));
+                    keys.push_back(fluxEpochKey(unit));
+                }
+            }
+        }
+        fluxInitialisedOps.clear();
+        stateHost.clear();
+        stateHostEpoch.clear();
+    }
+    redis::Redis::getState().delMany(keys);
+    fluxStaticPlaced.store(false, std::memory_order_release);
+    SPDLOG_INFO("Flux static placement: cleared the owners of {} units, "
+                "placing them again",
+                keys.size() / 2);
+    placeStaticStateFlux(hostMap);
 }
 
 std::string StateAwareScheduler::resolveStateHost(
@@ -2721,6 +2897,12 @@ std::vector<std::string> StateAwareScheduler::scheduleMessagesBatch(
         fluxKeptWorkThisPass = 0;
         fluxPassWork.reset();
         pheromonePassIdle.reset();
+    }
+
+    // Planner, static placement: every stateful operator is placed, over all
+    // workers, before the first input is routed.
+    if (isplanner && scheduleMode == ModeFlux) {
+        placeStaticStateFlux(hostMap);
     }
 
     // Planner: inputs, by when, for the input rate scale.
@@ -6991,6 +7173,8 @@ void StateAwareScheduler::resetScheduler()
     stateHost.clear();
     stateHostEpoch.clear();
     fluxRingShards.clear();
+    fluxStaticWork.clear();
+    fluxStaticPlaced.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(fluxAssignedMx);
         fluxAssignedSinceStats.clear();

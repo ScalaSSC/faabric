@@ -221,6 +221,9 @@ class Redis
 
     void del(const std::string& key);
 
+    // DEL of every key given, in one round trip.
+    void delMany(const std::vector<std::string>& keys);
+
     long getCounter(const std::string& key);
 
     long incr(const std::string& key);

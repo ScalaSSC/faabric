@@ -29,6 +29,15 @@ class InstanceMetrics
         return count;
     }
 
+    // Executor time the requests took, in us: each batch's span once, split
+    // over the requests it ran -- every request of a batch is stamped with
+    // the whole batch's span.
+    double getExecutorTimeUs() const
+    {
+        faabric::util::SharedLock lock(instMx);
+        return executorTimeUs;
+    }
+
     // Plain-value copy of the running lifecycle averages, for numeric
     // consumers (e.g. the mode-4 non-linear scaling model). Counts and
     // averages are cumulative since start/reset; interval values are obtained
@@ -104,6 +113,9 @@ class InstanceMetrics
           avgWorkerExecuteCpuTime +
           (newWorkerExecuteCpuTime - avgWorkerExecuteCpuTime) /
             static_cast<double>(count);
+        executorTimeUs +=
+          static_cast<double>(std::max(0, newWorkerExecuteTime)) /
+          std::max(1, newExecuteBatchSize);
         int recordBatchSize = ++batchCounter[newExecuteBatchSize];
         if (recordBatchSize >= newExecuteBatchSize) {
             batchCount++;
@@ -197,6 +209,7 @@ class InstanceMetrics
         doc.AddMember("forwardCountHist", forwardHist(forwardCountHist), alloc);
         // The same for the requests of inputs that arrived once warmed up.
         doc.AddMember("countStable", countStable, alloc);
+        doc.AddMember("executorTimeUs", executorTimeUs, alloc);
         doc.AddMember(
           "forwardCountHistStable", forwardHist(forwardCountHistStable), alloc);
 
@@ -224,6 +237,7 @@ class InstanceMetrics
         avgWorkerExecuteTime = 0.0;
         avgWorkerExecuteCpuTime = 0.0;
         avgExecuteBatchSize = 0.0;
+        executorTimeUs = 0.0;
 
         batchCounter.clear();
         hostStats.clear();
@@ -252,6 +266,8 @@ class InstanceMetrics
     double avgWorkerExecuteTime = 0.0;
     double avgWorkerExecuteCpuTime = 0.0;
     double avgExecuteBatchSize = 0.0;
+    // See getExecutorTimeUs.
+    double executorTimeUs = 0.0;
     std::map<int, int> batchCounter;
     std::map<std::string, int> hostStats;
 

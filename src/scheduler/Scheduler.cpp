@@ -3017,6 +3017,17 @@ Scheduler::StateUpdateCost Scheduler::updateStatesInfo(
     // If it's initialization, we don't need to migrate. Just return after
     // updating the states info.
     if (isInitialization) {
+        // ModeFlux: a re-plan with nothing in flight (reschedule mode 1).
+        // The state goes below, so this worker holds no unit any more: each
+        // is admitted again against its owner in Redis, which the planner
+        // may just have changed (replaceStaticStateFlux).
+        if (scheduleMode == faabric::batch_scheduler::ModeFlux) {
+            {
+                faabric::util::FullLock unitsLock(fluxKnownUnitsMx);
+                fluxKnownUnits.clear();
+            }
+            clearFluxMigrationState();
+        }
         createLocalState(statesInfo);
         replanPauseStartUs.store(0, std::memory_order_release);
         isUpdateState = false;
