@@ -897,7 +897,7 @@ void Planner::dequeueScheduledMsgs()
         // ModeFlux routes the next inputs by. The hosts side by side -- the
         // last one on this thread, which would only be waiting otherwise.
         bool keepRoom = scheduleMode == batch_scheduler::ModeFlux &&
-                        !stateAwareScheduler->isPheromone();
+                        stateAwareScheduler->fluxOwnsUnits();
         auto sendTo = [this, keepRoom](
                         const std::string& hostIp,
                         std::list<std::unique_ptr<faabric::Message>> msgsIn) {
@@ -1640,6 +1640,16 @@ bool Planner::resetParameter(
         }
         SPDLOG_INFO("Flux advice spare targets set to {}", value);
     }
+    if (key == "pheromone_local_state") {
+        // Pheromone (schedule_mode 13), a baseline: 1 gives it Flux's state
+        // and leaves it only its routing of stateless requests. Workers take
+        // it too.
+        if (stateAwareScheduler) {
+            stateAwareScheduler->setPheromoneLocalState(value != 0);
+        }
+        SPDLOG_INFO("Pheromone with Flux's state: {}",
+                    value != 0 ? "ON" : "OFF");
+    }
     if (key == "flux_static_placement") {
         // Experiments only: 0 home, 1 spread, 2 by operator.
         if (stateAwareScheduler) {
@@ -2336,9 +2346,9 @@ void Planner::updateRuntimeStats()
                 // cannot get through before the next round, and those holding
                 // part of an operator that now fits on one worker to hand it
                 // over. Goes out with the next fetch, alongside these stats.
-                // Pheromone moves nothing, so has no advice to give.
+                // Plain Pheromone moves nothing, so has no advice to give.
                 if (scheduleMode == batch_scheduler::ModeFlux &&
-                    !stateAwareScheduler->isPheromone()) {
+                    stateAwareScheduler->fluxOwnsUnits()) {
                     auto snapshot = stateAwareScheduler->getClusterSnapshot();
                     int64_t offloadStartNs = faabric::util::getCpuTimeNano();
                     auto plans = stateAwareScheduler->planFluxOffload(

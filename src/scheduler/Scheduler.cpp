@@ -148,8 +148,13 @@ Scheduler::Scheduler()
                 queued += queue->getMessagesCount();
             }
         }
+        // Plain Pheromone's executors are max_executors per worker; with
+        // Flux's state, the worker's as ModeFlux caps them.
+        int executors = decentralScheduler.fluxOwnsUnits()
+                          ? static_cast<int>(fluxExecutorCap())
+                          : maxExecutors;
         std::lock_guard<std::mutex> lock(fluxParidxRunMx);
-        return maxExecutors - fluxRunningTotal - queued;
+        return executors - fluxRunningTotal - queued;
     });
     fluxRebalanceThread = std::thread(&Scheduler::fluxRebalanceLoop, this);
     pheromoneForwardThread =
@@ -642,9 +647,10 @@ bool Scheduler::reserveParidxRunFlux(const std::string& funcParStr)
         std::lock_guard<std::mutex> lock(fluxParidxRunMx);
         auto& load = fluxParidxLoad[funcParStr];
         int& operatorRunning = fluxOperatorRunning[fluxOperatorOf(funcParStr)];
-        // Pheromone has a fixed set of executors per worker, whatever runs
-        // on them. ModeFlux caps the worker as a whole only if asked to.
-        int workerCap = decentralScheduler.isPheromone()
+        // Plain Pheromone has a fixed set of executors per worker, whatever
+        // runs on them. ModeFlux, and Pheromone with Flux's state, cap the
+        // worker as a whole only if asked to.
+        int workerCap = !decentralScheduler.fluxOwnsUnits()
                           ? maxExecutors
                           : fluxWorkerExecutors.load(std::memory_order_relaxed);
         bool workerFree = workerCap <= 0 || fluxRunningTotal < workerCap;
@@ -957,7 +963,7 @@ double Scheduler::fluxExecutorCap() const
 bool Scheduler::fluxDynamicCapacityOn() const
 {
     return scheduleMode == faabric::batch_scheduler::ModeFlux &&
-           !decentralScheduler.isPheromone();
+           decentralScheduler.fluxOwnsUnits();
 }
 
 double Scheduler::fluxCapacitySlotsNow() const
@@ -971,7 +977,7 @@ double Scheduler::fluxCapacitySlotsNow() const
     }
     // Never more than the worker will run at once.
     int workerCap = fluxWorkerExecutors.load(std::memory_order_relaxed);
-    if (workerCap > 0 && !decentralScheduler.isPheromone()) {
+    if (workerCap > 0 && decentralScheduler.fluxOwnsUnits()) {
         slots = std::min(slots, static_cast<double>(workerCap));
     }
     return slots;
@@ -1157,7 +1163,7 @@ faabric::FluxRoom Scheduler::fluxRoomNow()
 {
     faabric::FluxRoom room;
     if (scheduleMode != faabric::batch_scheduler::ModeFlux ||
-        decentralScheduler.isPheromone()) {
+        !decentralScheduler.fluxOwnsUnits()) {
         return room;
     }
     // Its slots less the demand on them (fluxLocalWorkOf): over a
@@ -1207,10 +1213,10 @@ void Scheduler::fillFluxWorkerStats(faabric::WorkerStats& out)
       fluxQueueWaitLastUs.load(std::memory_order_relaxed));
     // The slots planned with here -- measured, or configured, and within the
     // worker's executor cap -- so that the planner and the other workers plan
-    // with the same. 0 outside ModeFlux and under Pheromone.
+    // with the same. 0 outside ModeFlux and under plain Pheromone.
     out.set_fluxcapacityslots(scheduleMode ==
                                     faabric::batch_scheduler::ModeFlux &&
-                                  !decentralScheduler.isPheromone()
+                                  decentralScheduler.fluxOwnsUnits()
                                 ? fluxCapacitySlotsNow()
                                 : 0);
     {
@@ -1426,7 +1432,7 @@ void Scheduler::enqueueMessageBatch(
     // ModeFlux: requests queued here, per paridx and per unit of state.
     std::map<std::string, int> fluxParidxArrivals;
     std::map<std::string, int> fluxUnitArrivals;
-    bool pheromone = decentralScheduler.isPheromone();
+    bool ownsUnits = decentralScheduler.fluxOwnsUnits();
 
     while (!msgs.empty()) {
         std::unique_ptr<faabric::Message> msgPtr = std::move(msgs.front());
@@ -1448,9 +1454,9 @@ void Scheduler::enqueueMessageBatch(
         if (scheduleMode == faabric::batch_scheduler::ModeFlux) {
             std::string unitKey =
               faabric::batch_scheduler::StateAwareScheduler::fluxUnitKey(msg);
-            // Pheromone keeps no owners: any worker runs any unit, against
-            // its state in Redis.
-            if (!pheromone) {
+            // Plain Pheromone keeps no owners: any worker runs any unit,
+            // against its state in Redis.
+            if (ownsUnits) {
                 // Before admitMessageFlux: a unit mid-migration or already
                 // gone must not be recreated here.
                 if (divertMessageFlux(msgPtr,
@@ -1718,9 +1724,10 @@ bool Scheduler::executeBatchForQueue(const std::string& userFuncPar,
     bool fluxStatefulQueue = false;
     if (scheduleMode == faabric::batch_scheduler::ModeFlux) {
         auto node = decentralScheduler.lookupNode(user + "_" + func);
-        // Pheromone holds no units: its stateful requests run where they are.
+        // Plain Pheromone holds no units: its stateful requests run where
+        // they are.
         fluxStatefulQueue =
-          !decentralScheduler.isPheromone() && node != nullptr &&
+          decentralScheduler.fluxOwnsUnits() && node != nullptr &&
           node->type != faabric::batch_scheduler::NodeType::STATELESS;
     }
 
@@ -2435,7 +2442,7 @@ void Scheduler::dispatchChainedMsgs()
         // reply carrying the receiver's room (ModeFlux keeps it, the others
         // ignore it). The hosts side by side, the last on this thread.
         bool keepRoom = scheduleMode == faabric::batch_scheduler::ModeFlux &&
-                        !decentralScheduler.isPheromone();
+                        decentralScheduler.fluxOwnsUnits();
         auto sendTo = [this, keepRoom](
                         const std::string& hostIp,
                         std::list<std::unique_ptr<faabric::Message>> msgs) {
@@ -2495,18 +2502,15 @@ void Scheduler::resetParameter(std::string key, int32_t value)
         decentralScheduler.setScheduleMode(value);
         bool pheromone = value == faabric::batch_scheduler::ModePheromone;
         scheduleMode = pheromone ? faabric::batch_scheduler::ModeFlux : value;
-        // Pheromone keeps state in Redis. Turned on here, it is turned off
-        // here too, so a mode chosen after it does not inherit it.
-        auto& state = faabric::state::getGlobalState();
-        if (pheromone) {
-            pheromoneSetRemoteState =
-              pheromoneSetRemoteState || !state.accessRemote;
-            state.accessRemote = true;
-        } else if (pheromoneSetRemoteState) {
-            state.accessRemote = false;
-            pheromoneSetRemoteState = false;
-        }
+        applyPheromoneStateAccess();
         SPDLOG_INFO("Reset schedule_mode parameter to : {}", value);
+    } else if (key == "pheromone_local_state") {
+        // Pheromone (schedule_mode 13), a baseline: 1 gives it Flux's state
+        // -- owners, state held locally, rebalancing -- and leaves it only
+        // its routing of stateless requests. 0 (default): state in Redis.
+        decentralScheduler.setPheromoneLocalState(value != 0);
+        applyPheromoneStateAccess();
+        SPDLOG_INFO("Reset pheromone_local_state parameter to : {}", value);
     } else if (key == "pheromone_forward_delay_ms") {
         pheromoneForwardDelayMs = std::max(0, value);
         SPDLOG_INFO("Pheromone forwards requests waiting {} ms",
@@ -2766,12 +2770,12 @@ void Scheduler::notifyExecutorFinished(const faabric::Message& msg)
 
     // Its run slot and executor are free again, so its queue may dispatch.
     // Only now: a dispatcher woken any earlier would find neither free, and
-    // nothing would wake it again. Under Pheromone the executor is the
+    // nothing would wake it again. Under plain Pheromone the executor is the
     // worker's, so any queue may be the one waiting for it; so it is when a
     // queue was held back by a shared cap -- the worker's, or its operator's
     // held by another paridx -- and the slot then goes to the
     // queue whose next request descends from the oldest input.
-    if (decentralScheduler.isPheromone() || capWaiting) {
+    if (!decentralScheduler.fluxOwnsUnits() || capWaiting) {
         markAllDispatchPending();
     } else {
         markDispatchPending(faabric::util::getUserFuncPar(msg));
@@ -3690,11 +3694,11 @@ void Scheduler::fluxRebalanceLoop()
         // the period's new inputs take up the room claimed for this worker's
         // backlog. Not within half a period of the last round, and if no
         // advice comes in twice the period, anyway. Every other mode, and
-        // Pheromone, every period. Sleep in short steps so a long period does
-        // not hold up shutdown.
+        // plain Pheromone, every period. Sleep in short steps so a long period
+        // does not hold up shutdown.
         bool byAdvice = scheduleMode == faabric::batch_scheduler::ModeFlux &&
                         fluxRebalancePeriod > 0 &&
-                        !decentralScheduler.isPheromone();
+                        decentralScheduler.fluxOwnsUnits();
         if (byAdvice) {
             int64_t earliestMs = lastRoundMs + period / 2;
             int64_t latestMs = lastRoundMs + 2 * static_cast<int64_t>(period);
@@ -3743,7 +3747,7 @@ void Scheduler::fluxRebalanceLoop()
         rollFluxParidxWindows();
 
         if (scheduleMode != faabric::batch_scheduler::ModeFlux ||
-            fluxRebalancePeriod <= 0 || decentralScheduler.isPheromone()) {
+            fluxRebalancePeriod <= 0 || !decentralScheduler.fluxOwnsUnits()) {
             continue;
         }
         if (decentralScheduler.fluxDisabled(
@@ -3761,6 +3765,22 @@ void Scheduler::fluxRebalanceLoop()
             SPDLOG_ERROR(
               "Flux rebalancing on {} failed: {}", thisHost, e.what());
         }
+    }
+}
+
+void Scheduler::applyPheromoneStateAccess()
+{
+    // Plain Pheromone keeps state in Redis. Turned on here, it is turned off
+    // here too, so a mode or setting chosen after it does not inherit it.
+    auto& state = faabric::state::getGlobalState();
+    if (scheduleMode == faabric::batch_scheduler::ModeFlux &&
+        !decentralScheduler.fluxOwnsUnits()) {
+        pheromoneSetRemoteState =
+          pheromoneSetRemoteState || !state.accessRemote;
+        state.accessRemote = true;
+    } else if (pheromoneSetRemoteState) {
+        state.accessRemote = false;
+        pheromoneSetRemoteState = false;
     }
 }
 
@@ -4401,7 +4421,8 @@ static bool fluxMovedBefore(const faabric::Message& msg)
 void Scheduler::spillStatelessFlux()
 {
     // Ablated rebalancing, all of it or that of stateless requests, moves
-    // nothing.
+    // nothing; nor does Pheromone's, with Flux's state or not, which routes
+    // stateless requests its own way.
     if (scheduleMode != faabric::batch_scheduler::ModeFlux ||
         decentralScheduler.isPheromone() ||
         decentralScheduler.fluxDisabled(

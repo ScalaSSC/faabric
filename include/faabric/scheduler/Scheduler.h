@@ -958,8 +958,11 @@ class Scheduler
     // waiting this long (ms) after go to the planner, the coordinator.
     std::atomic<int> pheromoneForwardDelayMs = 5;
     // Whether choosing Pheromone turned access_state_remote on, so that
-    // choosing another mode turns it off again.
+    // choosing another mode, or Pheromone with Flux's state, turns it off
+    // again.
     bool pheromoneSetRemoteState = false;
+    // access_state_remote on under plain Pheromone, off again after.
+    void applyPheromoneStateAccess();
     std::thread pheromoneForwardThread;
     void pheromoneForwardLoop();
     // Hands every request here that has waited too long to the planner.

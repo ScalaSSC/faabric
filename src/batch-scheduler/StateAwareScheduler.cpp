@@ -1050,7 +1050,7 @@ void StateAwareScheduler::setClusterWorkerStats(
 
     // Each worker's room for routing, from these stats -- unless it replied
     // within the last few windows, which says more than stats a round old.
-    if (scheduleMode == ModeFlux && !isPheromone()) {
+    if (scheduleMode == ModeFlux && fluxOwnsUnits()) {
         double tauUs = fluxAdmitWaitUs();
         double scale = fluxInputRateScale();
         std::lock_guard<std::mutex> lock(fluxOffloadMx);
@@ -2686,7 +2686,9 @@ std::string StateAwareScheduler::scheduleMessageFlux(
   const std::unique_ptr<Message>& msg,
   FluxOpRoutes& routes)
 {
-    if (pheromone) {
+    // Plain Pheromone routes everything its own way; with Flux's state, only
+    // what is not stateful.
+    if (pheromone && !pheromoneLocalState) {
         return scheduleMessagePheromone(hostMap, userFunc, msg, routes);
     }
 
@@ -2702,10 +2704,16 @@ std::string StateAwareScheduler::scheduleMessageFlux(
         // and it is never wrong in the way a made-up shard would be.
         SPDLOG_WARN("Flux: {} is not in the registered DAG, routing by load",
                     userFunc);
+        if (pheromone) {
+            return scheduleMessagePheromone(hostMap, userFunc, msg, routes);
+        }
         return scheduleStatelessMessageFlux(userFunc, hostMap, msg, &route);
     }
 
     if (route.node->type == NodeType::STATELESS) {
+        if (pheromone) {
+            return scheduleMessagePheromone(hostMap, userFunc, msg, routes);
+        }
         return scheduleStatelessMessageFlux(userFunc, hostMap, msg, &route);
     }
 
@@ -2720,6 +2728,22 @@ std::string StateAwareScheduler::scheduleMessageFlux(
     msg->set_hash(parallelismInfo.hash);
     msg->set_parallelismid(parallelismInfo.parallelismIdx);
     msg->set_shardid(std::max(parallelismInfo.shardIdx, 0));
+
+    // Pheromone with Flux's state: a stateful request takes an executor
+    // where it goes, which Pheromone's routing of the stateless ones counts
+    // -- the planner per host until the next stats, a worker its own idle
+    // ones down this pass.
+    if (pheromone && (isplanner || host == localHost)) {
+        std::lock_guard<std::mutex> lock(fluxAssignedMx);
+        if (isplanner) {
+            pheromoneAssigned[host]++;
+        } else {
+            if (!pheromonePassIdle) {
+                pheromonePassIdle = pheromoneIdle ? pheromoneIdle() : 1;
+            }
+            --*pheromonePassIdle;
+        }
+    }
 
     return host;
 }

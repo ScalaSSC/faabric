@@ -454,8 +454,24 @@ class StateAwareScheduler : public BatchScheduler
     FluxAdmit fluxAdmitNow(const std::string& ip);
     void drawFluxAdmit(const std::string& ip, double us);
 
-    // Pheromone (ModePheromone): whether this scheduler runs it.
+    // Pheromone (ModePheromone): whether this scheduler runs it -- its routing
+    // of stateless requests, and of stateful ones too unless
+    // pheromoneLocalState.
     bool isPheromone() const { return pheromone.load(); }
+
+    // Pheromone with Flux's state (`pheromone_local_state`, a baseline):
+    // stateful requests and their state are as under ModeFlux -- owners,
+    // state held locally, rebalancing, merges -- and only stateless requests
+    // are routed as Pheromone routes them.
+    void setPheromoneLocalState(bool value) { pheromoneLocalState = value; }
+
+    // ModeFlux: whether units of state have owners, and with them all that
+    // keeps them -- forwarding to owners, rebalancing, merges, measured
+    // capacity. Everywhere but plain Pheromone, whose state is in Redis.
+    bool fluxOwnsUnits() const
+    {
+        return !pheromone.load() || pheromoneLocalState.load();
+    }
 
     // Workers only: how many of the host's executors are idle, less the
     // requests already waiting for one.
@@ -1364,6 +1380,8 @@ class StateAwareScheduler : public BatchScheduler
     // Pheromone. Set with the schedule mode; scheduleMode then reads
     // ModeFlux.
     std::atomic<bool> pheromone = false;
+    // See setPheromoneLocalState. Kept across schedule modes and flushes.
+    std::atomic<bool> pheromoneLocalState = false;
     // Workers only; see setPheromoneIdleProvider. The current routing pass
     // reads it once, then counts down the requests it keeps here. Guarded by
     // fluxAssignedMx, and cleared with the other per-pass fields.
