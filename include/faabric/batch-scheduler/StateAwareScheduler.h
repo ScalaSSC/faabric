@@ -1468,6 +1468,8 @@ class StateAwareScheduler : public BatchScheduler
     // operators; routing loads an instance to kFaaSPRAlpha of its capacity.
     static constexpr int kFaaSPRHGLimit = 4;
     static constexpr double kFaaSPRAlpha = 0.9;
+    // A worker's max_executors when none was set (Scheduler::maxExecutors).
+    static constexpr int kWorkerDefaultMaxExecutors = 10;
     std::atomic<int> faasprNetUs{ 1000 };
     std::atomic<int> faasprColdStartUs{ 10000 };
     // Planner, guarded by scheduleMx: per operator, its request count at the

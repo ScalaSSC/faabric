@@ -2820,7 +2820,8 @@ std::string StateAwareScheduler::scheduleMessagePheromone(
     std::tuple<bool, bool, int> chosenKey{ false, false, 0 };
     for (size_t i = 0; i < hosts.size(); i++) {
         const std::string& ip = *hosts[(start + i) % hosts.size()];
-        int executors = maxExecutorsPerWorker > 0 ? maxExecutorsPerWorker : 10;
+        int executors = maxExecutorsPerWorker > 0 ? maxExecutorsPerWorker
+                                                  : kWorkerDefaultMaxExecutors;
         int busy = 0;
         auto statsIt = snapshot->stats.find(ip);
         if (statsIt != snapshot->stats.end()) {

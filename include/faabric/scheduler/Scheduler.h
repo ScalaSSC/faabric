@@ -812,6 +812,8 @@ class Scheduler
 
     // Throttle for logFluxExecutorCensus.
     std::atomic<int64_t> lastFluxExecutorLogMs{ 0 };
+    // Throttle for claimExecutor's warning of a pool past its budget.
+    std::atomic<int64_t> lastPoolOverBudgetLogMs{ 0 };
 
     // ---- ModeFlux rebalancing ----
     // Guards the four maps below. Never held across a network call. Shared

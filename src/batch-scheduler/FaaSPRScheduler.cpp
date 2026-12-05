@@ -51,15 +51,27 @@ void StateAwareScheduler::rescheduleAppFaaSPR(
     }
     auto& appNodes = application->getNodes();
 
-    // Workers in a fixed order, each with its slots (R_j).
+    // Workers in a fixed order, each with its slots (R_j): the executors it
+    // runs at once -- max_executors as the planner was given it, else as the
+    // worker last reported it, else the workers' default. Never the slots a
+    // worker registers with (OVERWRITE_SLOTS, 10^7 by default): sized by
+    // those, every instance count, and with it every executor budget, was
+    // in the millions, and no worker capped its executors.
+    auto snapshot = getClusterSnapshot();
     std::vector<std::string> hosts;
     std::map<std::string, int> hostIndex;
     std::vector<int> slots;
-    for (const auto& [ip, host] : hostMap) {
+    for (const auto& [ip, _] : hostMap) {
         hostIndex[ip] = static_cast<int>(hosts.size());
         hosts.push_back(ip);
-        int s = maxExecutorsPerWorker > 0 ? maxExecutorsPerWorker
-                                          : (host ? host->slots : 1);
+        int s = maxExecutorsPerWorker;
+        if (s <= 0) {
+            auto statsIt = snapshot->stats.find(ip);
+            s = statsIt != snapshot->stats.end() &&
+                    statsIt->second.paridxcap() > 0
+                  ? statsIt->second.paridxcap()
+                  : kWorkerDefaultMaxExecutors;
+        }
         slots.push_back(std::max(1, s));
     }
     const int n = static_cast<int>(hosts.size());

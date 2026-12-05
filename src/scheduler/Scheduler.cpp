@@ -2835,9 +2835,39 @@ std::shared_ptr<faabric::executor::Executor> Scheduler::claimExecutor(
     auto executor =
       faabric::executor::getExecutorFactory()->createExecutor(msg);
     executor->tryClaim();
+    size_t poolSize = 0;
     {
         std::lock_guard<std::mutex> lock(pool->mx);
         pool->all.emplace(executor.get(), executor);
+        poolSize = pool->all.size();
+    }
+
+    // Other modes: a pool past its replica budget means something dispatched
+    // around the cap (executorAvailable) -- each executor is a thread and a
+    // module, and unchecked that ends in the OOM killer. Say which pool, at
+    // most once a second.
+    if (scheduleMode != faabric::batch_scheduler::ModeFlux) {
+        int budget = 1;
+        {
+            faabric::util::SharedLock replicasLock(maxReplicasMx);
+            auto it = maxReplicasMap.find(funcStr);
+            if (it != maxReplicasMap.end()) {
+                budget = it->second;
+            }
+        }
+        int64_t nowMs = faabric::util::getGlobalClock().epochMillis();
+        int64_t lastMs =
+          lastPoolOverBudgetLogMs.load(std::memory_order_relaxed);
+        if (static_cast<int64_t>(poolSize) > budget && nowMs - lastMs >= 1000 &&
+            lastPoolOverBudgetLogMs.compare_exchange_strong(lastMs, nowMs)) {
+            SPDLOG_WARN("Executor pool {} on {} has {} executors, past its "
+                        "budget of {} (max_executors {})",
+                        funcStr,
+                        thisHost,
+                        poolSize,
+                        budget,
+                        maxExecutors);
+        }
     }
     return executor;
 }
