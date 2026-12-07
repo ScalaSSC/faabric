@@ -6520,6 +6520,42 @@ void StateAwareScheduler::rescheduleAppFaaSFlow(const HostMap& hostMap)
     printScheduleInfomation();
 }
 
+int StateAwareScheduler::faasFlowScaledHostCount(
+  const faabric::planner::ApplicationMetrics* metrics,
+  int numHosts)
+{
+    int64_t nowUs = faabric::util::getGlobalClock().epochMicros();
+    int previous = faasFlowHostsInUse;
+    if (previous <= 0) {
+        faasFlowHostsInUse = 1;
+        faasFlowScaleStartUs = nowUs;
+        SPDLOG_INFO("FaaSFlow scaling: first partition, on 1 worker");
+        return 1;
+    }
+    int count = previous;
+    if (metrics != nullptr &&
+        nowUs - faasFlowScaleStartUs >=
+          faasFlowScaleGraceSec.load(std::memory_order_relaxed) * 1e6) {
+        auto signals = metrics->getScalingSignals(kFaaSFlowScaleWindowSec);
+        double input = signals.avgInputRate;
+        double done = signals.avgThroughput;
+        if (done > 0 && input > (1.0 + kFaaSFlowScaleMargin) * done) {
+            count = static_cast<int>(
+              std::ceil(static_cast<double>(previous) * input / done));
+        }
+        count = std::clamp(count, 1, std::max(1, numHosts));
+        SPDLOG_INFO("FaaSFlow scaling: input {:.1f}/s against throughput "
+                    "{:.1f}/s over the last {} s on {} workers: {} workers",
+                    input,
+                    done,
+                    kFaaSFlowScaleWindowSec,
+                    previous,
+                    count);
+    }
+    faasFlowHostsInUse = count;
+    return count;
+}
+
 void StateAwareScheduler::rescheduleAppFaaSFlowAdaptive(
   const HostMap& hostMap,
   const faabric::planner::ApplicationMetrics* metrics)
@@ -6535,14 +6571,19 @@ void StateAwareScheduler::rescheduleAppFaaSFlowAdaptive(
         SPDLOG_INFO("Adaptive: avgInputRate(3s)={:.1f}", avgInputRate);
     }
 
-    int usedHostCount =
-      metrics && faasFlowAdaptiveHosts
-        ? metrics->computeAdaptiveHostCount(avgInputRate, numHosts)
-        : numHosts;
+    int usedHostCount = numHosts;
+    if (faasFlowAdaptiveHosts == 2) {
+        usedHostCount = faasFlowScaledHostCount(metrics, numHosts);
+    } else if (metrics && faasFlowAdaptiveHosts == 1) {
+        usedHostCount =
+          metrics->computeAdaptiveHostCount(avgInputRate, numHosts);
+    }
     SPDLOG_INFO("Adaptive: usedHostCount={}", usedHostCount);
 
     // Distribute reqResource proportionally to each operator's processedTuples.
-    if (avgInputRate > 0.0) {
+    // Always when scaled with the load: the resources quantiseResources gave
+    // are for every worker, far more than the few it may start on.
+    if (avgInputRate > 0.0 || faasFlowAdaptiveHosts == 2) {
         double totalRequired = static_cast<double>(usedHostCount);
         double totalProcessed = 0.0;
         for (const auto& [name, node] : application->getNodes())
@@ -7245,6 +7286,8 @@ void StateAwareScheduler::resetScheduler()
     faasprRate.clear();
     faasprLastPlanUs = 0;
     faasprLastPlacement.clear();
+    faasFlowHostsInUse = 0;
+    faasFlowScaleStartUs = 0;
     {
         std::lock_guard<std::mutex> lock(faasprBudgetMx);
         faasprBudget.clear();

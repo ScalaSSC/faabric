@@ -120,11 +120,25 @@ class StateAwareScheduler : public BatchScheduler
     // rescheduleAppClastPlacement.
     void setClastPlacement(bool value) { isClastPlacement = value; }
 
-    // Schedule mode 3 (FaaSFlow): whether a re-partition first shrinks the
-    // workers to the count its input rate needs. FaaSFlow itself partitions
-    // over every worker it has, so experiments comparing against it turn this
-    // off; on by default, as earlier experiments ran it.
-    void setFaaSFlowAdaptiveHosts(bool value) { faasFlowAdaptiveHosts = value; }
+    // Schedule mode 3 (FaaSFlow): how many workers a re-partition uses.
+    //  0: every worker it has, as FaaSFlow partitions;
+    //  1: the count its input rate needs at the throughput per worker seen
+    //     at saturation
+    //  2: as few as keep up, scaled with the load
+    void setFaaSFlowAdaptiveHosts(int value)
+    {
+        faasFlowAdaptiveHosts = std::clamp(value, 0, 2);
+    }
+
+    int getFaaSFlowAdaptiveHosts() const { return faasFlowAdaptiveHosts; }
+
+    // Schedule mode 3, faasflow_adaptive_hosts 2: the seconds after the first
+    // partition before the worker count is first scaled
+    // (faasFlowScaledHostCount); every re-partition after that may scale it.
+    void setFaaSFlowScaleGraceSec(int sec)
+    {
+        faasFlowScaleGraceSec = std::max(0, sec);
+    }
 
     // Cluster-wide view: the stats the planner fetched from every worker in
     // its previous runtime-stats round, keyed by worker IP. Lives here rather
@@ -1194,6 +1208,10 @@ class StateAwareScheduler : public BatchScheduler
       const HostMap& hostMap,
       const faabric::planner::ApplicationMetrics* metrics);
 
+    int faasFlowScaledHostCount(
+      const faabric::planner::ApplicationMetrics* metrics,
+      int numHosts);
+
     // CLAST-placement hybrid for schedule modes 3 and 4 (isClastPlacement).
     // Step 1 asks the base mode for the ONLY thing we keep from it — the number
     // of workers it thinks the application needs:
@@ -1463,7 +1481,14 @@ class StateAwareScheduler : public BatchScheduler
     bool isClastPlacement = false;
 
     // Schedule mode 3 only; see setFaaSFlowAdaptiveHosts.
-    bool faasFlowAdaptiveHosts = true;
+    int faasFlowAdaptiveHosts = 1;
+    static constexpr int kFaaSFlowScaleWindowSec = 3;
+    static constexpr double kFaaSFlowScaleMargin = 0.1;
+    std::atomic<int> faasFlowScaleGraceSec{ 1 };
+    // Planner, faasflow_adaptive_hosts 2: the workers the last partition
+    // used.
+    int faasFlowHostsInUse = 0;
+    int64_t faasFlowScaleStartUs = 0;
 
     // ModeFaaSPR. See rescheduleAppFaaSPR. The paper's constants: a
     // horizontal group holds at least kFaaSPRHGLimit instances of each of its

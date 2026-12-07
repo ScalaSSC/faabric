@@ -1369,6 +1369,7 @@ bool Planner::resetParameter(
         "nl_min_fit_samples",
         "clast_placement",
         "faasflow_adaptive_hosts",
+        "faasflow_scale_grace_sec",
         "faasflow_qos_ms",
         "faasflow_degrade_pct",
         "faasflow_repartition_cooldown",
@@ -1504,12 +1505,27 @@ bool Planner::resetParameter(
             SPDLOG_INFO("Planner FaaSFlow latency window: {} s",
                         faasFlowLatencyWindowSec.load());
         } else if (key == "faasflow_adaptive_hosts") {
-            // Mode 3: 0 re-partitions over every worker, as FaaSFlow does.
+            // Mode 3: 0 re-partitions over every worker, as FaaSFlow does;
+            // 1 over the count the input rate needs at the throughput per
+            // worker seen at saturation; 2 over as few as keep up, scaled
+            // with the load (StateAwareScheduler::setFaaSFlowAdaptiveHosts).
             if (stateAwareScheduler) {
-                stateAwareScheduler->setFaaSFlowAdaptiveHosts(value == 1);
+                stateAwareScheduler->setFaaSFlowAdaptiveHosts(
+                  static_cast<int>(value));
             }
             SPDLOG_INFO("Planner FaaSFlow adaptive worker count: {}",
-                        value == 1 ? "ON" : "OFF");
+                        value == 2   ? "scaled with the load"
+                        : value == 1 ? "from saturated throughput"
+                                     : "OFF");
+        } else if (key == "faasflow_scale_grace_sec") {
+            // Mode 3, faasflow_adaptive_hosts 2: how long after the first
+            // partition the worker count is first scaled.
+            if (stateAwareScheduler) {
+                stateAwareScheduler->setFaaSFlowScaleGraceSec(
+                  static_cast<int>(value));
+            }
+            SPDLOG_INFO("Planner FaaSFlow scaling grace: {} s",
+                        std::max(0, static_cast<int>(value)));
         } else if (key == "faaspr_net_us") {
             // Mode 14: cost of one cross-worker chained call, weighting the
             // edges of FaaSPR's grouping.
@@ -1762,8 +1778,12 @@ void Planner::rescheduleApp(int rescheduleMode,
     int64_t lockedMs = clock.epochMillis();
     record.lockWaitMs = lockedMs - record.startMs;
 
-    // ModeFlux always runs on the whole cluster; see registerApp.
-    if (scheduleMode == batch_scheduler::ModeFlux) {
+    // ModeFlux always runs on the whole cluster; see registerApp. So does
+    // FaaSFlow scaled with the load, which picks how many of them it uses:
+    // the workers the last partition left active are too few to grow on.
+    if (scheduleMode == batch_scheduler::ModeFlux ||
+        (scheduleMode == 3 &&
+         stateAwareScheduler->getFaaSFlowAdaptiveHosts() == 2)) {
         state.activeHosts = convertToHostMap(state.hostMap);
     } else if (hostNum > 0 && hostNum <= (int)state.hostMap.size()) {
         state.activeHosts = faabric::util::getFirstNElements(
