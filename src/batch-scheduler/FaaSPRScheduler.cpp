@@ -90,37 +90,57 @@ void StateAwareScheduler::rescheduleAppFaaSPR(
     }
 
     // ------------------------------------------------------------------
-    // Instances per operator. The rate is over the interval since the last
-    // re-plan, smoothed; the executor time per request is over everything
-    // recorded since the metrics were last reset (processedTuples counts the
-    // same requests).
+    // Instances per operator. Its request rate is what arrives, not what is
+    // processed: the rate inputs reach the planner over the interval since
+    // the last re-plan -- every input offered, those turned away included --
+    // times the requests of it each input sets off (processed requests of it
+    // per processed input), smoothed. Past its instances' capacity, what is
+    // processed is only what they get through: sized by that, the instances
+    // would grow by a few per cent a re-plan after a jump in the input rate.
+    // The executor time per request is over everything recorded since the
+    // metrics were last reset (processedTuples counts the same requests).
     // ------------------------------------------------------------------
     std::map<std::string, double> execUsTotal;
     if (metrics != nullptr) {
         execUsTotal = metrics->getOpExecutorTimeUs();
     }
+    long inputsProcessed = 0;
+    for (const auto& name : application->getInputNodes()) {
+        auto nodeIt = appNodes.find(name);
+        if (nodeIt != appNodes.end()) {
+            inputsProcessed += std::max(0L, nodeIt->second->processedTuples);
+        }
+    }
     int64_t nowUs = faabric::util::getGlobalClock().epochMicros();
+    double inputRate = 0;
+    if (metrics != nullptr) {
+        int64_t lastPlanUs = 0;
+        {
+            faabric::util::SharedLock lock(scheduleMx);
+            lastPlanUs = faasprLastPlanUs;
+        }
+        // Whole seconds, the metrics' granularity: at least the last one.
+        int windowSec =
+          lastPlanUs > 0
+            ? std::clamp(
+                static_cast<int>(std::lround((nowUs - lastPlanUs) / 1e6)),
+                1,
+                kFaaSPRMaxRateWindowSec)
+            : 1;
+        inputRate = metrics->getScalingSignals(windowSec).avgInputRate;
+    }
     std::map<std::string, double> rates;
     {
         faabric::util::FullLock lock(scheduleMx);
-        double dtSec =
-          faasprLastPlanUs > 0 ? (nowUs - faasprLastPlanUs) / 1e6 : 0;
         for (auto& op : ops) {
             long count = std::max(0L, op.node->processedTuples);
-            auto lastIt = faasprLastCount.find(op.name);
-            if (metrics != nullptr && dtSec > 0 &&
-                lastIt != faasprLastCount.end()) {
-                // Fewer than last time: the metrics were reset meanwhile.
-                long delta =
-                  count >= lastIt->second ? count - lastIt->second : count;
-                double rate = static_cast<double>(delta) / dtSec;
+            if (inputRate > 0 && inputsProcessed > 0) {
+                double rate = inputRate * static_cast<double>(count) /
+                              static_cast<double>(inputsProcessed);
                 auto rateIt = faasprRate.find(op.name);
                 faasprRate[op.name] = rateIt == faasprRate.end()
                                         ? rate
                                         : 0.5 * rateIt->second + 0.5 * rate;
-            }
-            if (metrics != nullptr) {
-                faasprLastCount[op.name] = count;
             }
             auto execIt = execUsTotal.find(op.name);
             if (count > 0 && execIt != execUsTotal.end() &&

@@ -1169,8 +1169,10 @@ class StateAwareScheduler : public BatchScheduler
     /**
      * ModeFaaSPR: place every operator's instances, and its units of state,
      * by FaaSPR's Algorithms 1 and 2 over all of `hostMap`, one server group.
-     * Instances per operator: its request rate over the last interval times
-     * the executor time one takes, over alpha (0.9). Edges weigh the expected
+     * Instances per operator: its request rate over the last interval -- the
+     * rate inputs arrive at the planner times the requests of it each sets
+     * off, so what is offered rather than what got through -- times the
+     * executor time one takes, over alpha (0.9). Edges weigh the expected
      * cross-worker cost of one request of their source (calls per request x
      * faasprNetUs); keeping an instance where it was is worth
      * faasprColdStartUs, in place of the paper's cold start. Without metrics,
@@ -1472,10 +1474,12 @@ class StateAwareScheduler : public BatchScheduler
     static constexpr int kWorkerDefaultMaxExecutors = 10;
     std::atomic<int> faasprNetUs{ 1000 };
     std::atomic<int> faasprColdStartUs{ 10000 };
-    // Planner, guarded by scheduleMx: per operator, its request count at the
-    // last re-plan and its smoothed request rate; when that was; and the
-    // instances each worker had (operator -> ip -> instances).
-    std::map<std::string, long> faasprLastCount;
+    // The longest interval the input rate is taken over: re-plans further
+    // apart go by the last this many seconds.
+    static constexpr int kFaaSPRMaxRateWindowSec = 10;
+    // Planner, guarded by scheduleMx: per operator, its smoothed request
+    // rate; when the last re-plan was; and the instances each worker had
+    // (operator -> ip -> instances).
     std::map<std::string, double> faasprRate;
     int64_t faasprLastPlanUs = 0;
     std::map<std::string, std::map<std::string, int>> faasprLastPlacement;

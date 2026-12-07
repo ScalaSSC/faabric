@@ -7242,7 +7242,6 @@ void StateAwareScheduler::resetScheduler()
     fluxRingShards.clear();
     fluxStaticWork.clear();
     fluxStaticPlaced.store(false, std::memory_order_release);
-    faasprLastCount.clear();
     faasprRate.clear();
     faasprLastPlanUs = 0;
     faasprLastPlacement.clear();
